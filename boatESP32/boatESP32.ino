@@ -75,7 +75,10 @@ unsigned long pinHighSince = 0;
 // an SOS is an operator action on the backend/dashboard.
 // For the back-to-back press bench test build with SOS_HOLD_MS = 2000 (see TEST_PLAN.md).
 const unsigned long SOS_HOLD_MS = 30000;
-const unsigned long SOS_REPEAT_MS = LORA_AIRTIME_MS * 2 > 1000 ? LORA_AIRTIME_MS * 2 : 1000;
+// Note: longer than SEND_INTERVAL, so during the latch the boat transmits
+// less often than in normal telemetry (lower duty cycle, see boot printout).
+const unsigned long SOS_REPEAT_MS = 3000;
+static_assert(LORA_AIRTIME_MS * 2 < SOS_REPEAT_MS, "SOS repeat must leave airtime x2 margin");
 uint32_t bootId = 0;       // esp_random() per boot; backend dedupes on (boat, bootId, seq)
 uint32_t sosBootTag = 0;   // bootId high half, so sosIds differ across reboots
 uint16_t sosCounter = 0;
@@ -125,6 +128,11 @@ void setup() {
   LoRa.enableCrc();
 
   Serial.printf("LoRa init OK, max-payload airtime ~%lu ms\n", (unsigned long)LORA_AIRTIME_MS);
+  // Worst case (max payload); real packets are a few bytes shorter.
+  Serial.printf("Duty cycle: normal %.1f%% (%lu/%lu ms), SOS latch %.1f%% (%lu/%lu ms for %lu s)\n",
+                100.0 * LORA_AIRTIME_MS / SEND_INTERVAL, (unsigned long)LORA_AIRTIME_MS, SEND_INTERVAL,
+                100.0 * LORA_AIRTIME_MS / SOS_REPEAT_MS, (unsigned long)LORA_AIRTIME_MS, SOS_REPEAT_MS,
+                SOS_HOLD_MS / 1000);
   printRadioConfig();
 
   // MPU6050
