@@ -70,6 +70,15 @@ const float BATT_LOW_V = 6.8f;             // PLACEHOLDER — justify in study (
 const unsigned long BATT_SAMPLE_MS = 5000; // PLACEHOLDER — justify in study
 const int BATT_SAMPLES = 16;               // averaged per reading
 const int BATT_LOW_CONFIRM = 3;            // consecutive readings to set / clear battLow
+
+// Tilt (P2.2): complementary filter, gyro + accelerometer.
+constexpr float FILTER_ALPHA = 0.98f;      // PLACEHOLDER — justify in study (time constant ~0.5 s at 100 Hz)
+const unsigned long IMU_PERIOD_MS = 10;    // 100 Hz update, independent of SEND_INTERVAL (spec: >= 50 Hz)
+const float SEA_ROUGH_DEG = 15.0f;         // PLACEHOLDER — justify in study (calm/rough tilt label)
+const float CALIB_MAX_ACCEL_VAR = 0.01f;   // PLACEHOLDER — justify in study; (m/s^2)^2 per axis
+const int CALIB_MAX_ATTEMPTS = 5;          // then boot with zero offsets (bounded, never hang)
+const bool IMU_LOG = false;                // bench: true prints accel-only vs filtered at 10 Hz
+const unsigned long IMU_LOG_MS = 100;
 // ===== end Phase 2 config =====
 
 // ---- MPU6050 setup ----
@@ -126,6 +135,11 @@ bool sendPending = false;
 uint32_t seq = 0;  // +1 per transmitted packet incl. SOS repeats; restarts at 0 on reboot
 
 const uint32_t GPS_FIX_MAX_AGE_MS = 3000;
+
+// Tilt state, degrees. acc* = accelerometer-only (kept for the bench comparison).
+float filtRoll = 0, filtPitch = 0, accRoll = 0, accPitch = 0;
+bool imuStarted = false;
+unsigned long lastImuMs = 0, lastImuUs = 0, lastImuLogMs = 0;
 
 float battV = -1.0f;        // -1 until the first reading
 bool battLow = false;
@@ -189,6 +203,7 @@ void loop() {
   }
 
   checkSosButton();
+  updateImu();
   updateBattery();
 
   if (sosId && millis() - sosStart >= SOS_HOLD_MS) {
@@ -284,36 +299,118 @@ void checkSosButton() {
   Serial.printf("SOS PRESS: new sosId 0x%08lX\n", (unsigned long)sosId);
 }
 
+// Runs in setup() only (blocking is fine there). A calibration taken while the
+// unit moves would bake motion into the offsets, so it is rejected and retried
+// when any accel axis varies too much, at most CALIB_MAX_ATTEMPTS times.
 void calibrateMPU() {
-  Serial.println("Calibrating MPU6050 - keep it still and level...");
-
   const int samples = 500;
-  float sumAx = 0, sumAy = 0, sumAz = 0;
-  float sumGx = 0, sumGy = 0, sumGz = 0;
+  for (int attempt = 1; attempt <= CALIB_MAX_ATTEMPTS; attempt++) {
+    Serial.printf("Calibrating MPU6050 (attempt %d/%d) - keep it still and level...\n",
+                  attempt, CALIB_MAX_ATTEMPTS);
+    // double: E[x^2] - E[x]^2 on ~9.8 m/s^2 values loses too much precision in float.
+    double sumA[3] = {0, 0, 0}, sumSqA[3] = {0, 0, 0}, sumG[3] = {0, 0, 0};
 
-  for (int i = 0; i < samples; i++) {
-    sensors_event_t accel, gyroEvt, temp;
-    mpu.getEvent(&accel, &gyroEvt, &temp);
+    for (int i = 0; i < samples; i++) {
+      sensors_event_t accel, gyroEvt, temp;
+      mpu.getEvent(&accel, &gyroEvt, &temp);
+      const float a[3] = {accel.acceleration.x, accel.acceleration.y, accel.acceleration.z};
+      const float g[3] = {gyroEvt.gyro.x, gyroEvt.gyro.y, gyroEvt.gyro.z};
+      for (int k = 0; k < 3; k++) {
+        sumA[k] += a[k];
+        sumSqA[k] += (double)a[k] * a[k];
+        sumG[k] += g[k];
+      }
+      delay(5);
+    }
 
-    sumAx += accel.acceleration.x;
-    sumAy += accel.acceleration.y;
-    sumAz += accel.acceleration.z;
-    sumGx += gyroEvt.gyro.x;
-    sumGy += gyroEvt.gyro.y;
-    sumGz += gyroEvt.gyro.z;
+    double var[3];
+    for (int k = 0; k < 3; k++) var[k] = sumSqA[k] / samples - (sumA[k] / samples) * (sumA[k] / samples);
+    if (var[0] > CALIB_MAX_ACCEL_VAR || var[1] > CALIB_MAX_ACCEL_VAR || var[2] > CALIB_MAX_ACCEL_VAR) {
+      Serial.printf("Calibration REJECTED: accel variance x=%.4f y=%.4f z=%.4f (m/s^2)^2 > %.4f, unit is moving\n",
+                    var[0], var[1], var[2], CALIB_MAX_ACCEL_VAR);
+      delay(1000);
+      continue;
+    }
 
-    delay(5);
+    accelOffsetX = sumA[0] / samples;
+    accelOffsetY = sumA[1] / samples;
+    accelOffsetZ = (sumA[2] / samples) - 9.81;
+    gyroOffsetX = sumG[0] / samples;
+    gyroOffsetY = sumG[1] / samples;
+    gyroOffsetZ = sumG[2] / samples;
+    Serial.printf("Calibration done: accel var x=%.4f y=%.4f z=%.4f, gyro offset x=%.4f y=%.4f rad/s\n",
+                  var[0], var[1], var[2], gyroOffsetX, gyroOffsetY);
+    return;
   }
+  Serial.println("WARNING: calibration failed; using zero offsets. Tilt is not levelled and gyro "
+                 "bias is uncorrected (the accelerometer term still bounds drift).");
+}
 
-  accelOffsetX = sumAx / samples;
-  accelOffsetY = sumAy / samples;
-  accelOffsetZ = (sumAz / samples) - 9.81;
+constexpr float wrap180(float a) {
+  while (a > 180.0f) a -= 360.0f;
+  while (a < -180.0f) a += 360.0f;
+  return a;
+}
 
-  gyroOffsetX = sumGx / samples;
-  gyroOffsetY = sumGy / samples;
-  gyroOffsetZ = sumGz / samples;
+// angle = ALPHA*(angle + rate*dt) + (1-ALPHA)*accelAngle, written as
+// predicted + (1-ALPHA)*(accel - predicted) on the WRAPPED difference, so a
+// capsized boat near +/-180 deg roll is not averaged to 0 when 179 meets -179.
+constexpr float complementary(float angle, float rateDps, float dt, float accelAngle) {
+  float predicted = angle + rateDps * dt;
+  return wrap180(predicted + (1.0f - FILTER_ALPHA) * wrap180(accelAngle - predicted));
+}
 
-  Serial.println("Calibration done.");
+// Compile-time self-checks of the exact filter code (no host compiler available).
+constexpr float runFilter(float angle, float rateDps, float accelAngle, int steps) {
+  for (int i = 0; i < steps; i++) angle = complementary(angle, rateDps, 0.01f, accelAngle);
+  return angle;
+}
+static_assert(complementary(10.0f, 0, 0.01f, 10.0f) == 10.0f, "steady state holds");
+static_assert(runFilter(0, 0, 30.0f, 500) > 29.9f && runFilter(0, 0, 30.0f, 500) < 30.1f,
+              "converges to the accel angle (5 s at 100 Hz)");
+static_assert(complementary(0, 10.0f, 0.01f, 0) > 0.09f && complementary(0, 10.0f, 0.01f, 0) < 0.1f,
+              "integrates gyro: 10 deg/s x 10 ms x ALPHA");
+static_assert(complementary(179.0f, 0, 0.01f, -179.0f) > 178.0f ||
+              complementary(179.0f, 0, 0.01f, -179.0f) < -178.0f, "no collapse to 0 across +/-180");
+static_assert(runFilter(179.0f, 0, -179.0f, 500) < -178.9f, "converges across the wrap");
+static_assert(wrap180(190.0f) == -170.0f && wrap180(-190.0f) == 170.0f, "wrap180");
+
+void updateImu() {
+  if (imuStarted && millis() - lastImuMs < IMU_PERIOD_MS) return;
+  lastImuMs = millis();
+
+  sensors_event_t accel, gyroEvt, temp;
+  mpu.getEvent(&accel, &gyroEvt, &temp);
+  unsigned long nowUs = micros();
+
+  float ax = accel.acceleration.x - accelOffsetX;
+  float ay = accel.acceleration.y - accelOffsetY;
+  float az = accel.acceleration.z - accelOffsetZ;
+  accRoll  = atan2(ay, az) * RAD_TO_DEG;
+  accPitch = atan2(-ax, sqrt(ay * ay + az * az)) * RAD_TO_DEG;
+
+  if (!imuStarted) {  // seed from the accelerometer, no gyro history yet
+    filtRoll = accRoll;
+    filtPitch = accPitch;
+    lastImuUs = nowUs;
+    imuStarted = true;
+    return;
+  }
+  float dt = (nowUs - lastImuUs) * 1e-6f;
+  lastImuUs = nowUs;
+  if (dt > 0.1f) dt = 0.1f;  // after a long stall, don't integrate one huge gyro step
+
+  // Adafruit gives rad/s. Roll is rotation about X, pitch about Y (same axes as
+  // the atan2 terms above); bench-check the sign, flip here if filtered opposes accel.
+  float rollRate  = (gyroEvt.gyro.x - gyroOffsetX) * RAD_TO_DEG;
+  float pitchRate = (gyroEvt.gyro.y - gyroOffsetY) * RAD_TO_DEG;
+  filtRoll  = complementary(filtRoll, rollRate, dt, accRoll);
+  filtPitch = complementary(filtPitch, pitchRate, dt, accPitch);
+
+  if (IMU_LOG && millis() - lastImuLogMs >= IMU_LOG_MS) {
+    lastImuLogMs = millis();
+    Serial.printf("IMU,%lu,%.2f,%.2f,%.2f,%.2f\n", millis(), accRoll, accPitch, filtRoll, filtPitch);
+  }
 }
 
 void trySendPacket() {
@@ -329,20 +426,10 @@ void trySendPacket() {
   float speedKmph = gpsFix && gps.speed.isValid() ? gps.speed.kmph() : 0.0;
   uint32_t gpsUtc = gps.time.isValid() ? gps.time.value() : 0; // HHMMSScc
 
-  sensors_event_t accel, gyroEvt, temp;
-  mpu.getEvent(&accel, &gyroEvt, &temp);
-
-  float ax = accel.acceleration.x - accelOffsetX;
-  float ay = accel.acceleration.y - accelOffsetY;
-  float az = accel.acceleration.z - accelOffsetZ;
-
-  // Accelerometer-only tilt: boat acceleration/wave motion contaminates it, and
-  // the gyro offsets from calibrateMPU() are not used (no sensor fusion yet).
-  // seaCondition is a tilt threshold, not a sea-state measurement.
-  float roll  = atan2(ay, az) * 180.0 / PI;
-  float pitch = atan2(-ax, sqrt(ay * ay + az * az)) * 180.0 / PI;
-
-  String seaCondition = (abs(roll) > 15 || abs(pitch) > 15) ? "rough" : "calm";
+  // Filtered tilt from updateImu(). seaCondition is a calm/rough TILT label,
+  // not a sea-state (wave) measurement.
+  float roll = filtRoll, pitch = filtPitch;
+  String seaCondition = (fabsf(roll) > SEA_ROUGH_DEG || fabsf(pitch) > SEA_ROUGH_DEG) ? "rough" : "calm";
 
   String packet = "B1,";
   packet += gpsFix ? "1," : "0,";
