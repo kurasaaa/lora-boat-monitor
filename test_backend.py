@@ -164,6 +164,23 @@ def test_queued_packet_timestamps():
     assert abs((ev["received_ts"] - ev["ts"]) - 4.0) < 1e-6, ev
 
 
+def test_sos_type():
+    c = start_backend()
+    webhook_calls.clear()
+    base = pkt(sos=1, seq=1, sos_id=300, boot_id=2) + ",7.40,0"
+    post(c, base + ",2")  # 17 fields: auto_tilt
+    # Same event repeated; a mid-window trigger never changes the boat's type,
+    # and the backend keeps the type of the packet that created the event.
+    post(c, pkt(sos=1, seq=2, sos_id=300, boot_id=2) + ",7.40,0,2")
+    ev = c.get("/latest").get_json()["active_sos"]
+    assert ev["sos_type"] == 2 and len(sos_rows(c)) == 1, ev
+    assert webhook_calls[0]["sos_type"] == 2 and "auto_tilt" in webhook_calls[0]["text"]
+    assert c.get("/history?limit=1").get_json()[0]["sos_type"] == 2
+    # Older firmware: no sos_type -> None, still an event.
+    post(c, pkt(sos=1, seq=3, sos_id=301, boot_id=2))
+    assert c.get("/latest").get_json()["active_sos"]["sos_type"] is None
+
+
 def test_webhook_disabled_by_default():
     c = start_backend()
     webhook_calls.clear()

@@ -37,11 +37,11 @@ const int  LORA_SF       = 9;
 const long LORA_BW       = 125000;
 const int  LORA_TX_POWER = 17;            // dBm; check against NTC limits for the band/module
 const unsigned long SEND_INTERVAL = 2000; // boat periodic TX interval, ms
-const int  LORA_MAX_PAYLOAD = 112;        // bytes; longest packet the boat builds (worst case 111)
+const int  LORA_MAX_PAYLOAD = 114;        // bytes; longest packet the boat builds (worst case 113)
 
 // Time on air, Semtech AN1200.13: CR 4/5, explicit header, CRC on, 8-symbol
 // preamble, LDRO exactly as LoRa.setLdoFlag() decides it.
-// SF9/125 kHz, 112 B -> 4.096 ms/symbol, 12.25 + 138 symbols ~= 615 ms.
+// SF9/125 kHz, 114 B -> 4.096 ms/symbol, 12.25 + 138 symbols ~= 615 ms.
 constexpr uint32_t loraAirtimeMs(int sf, long bw, int payloadLen) {
   uint32_t tsymUs = (uint32_t)((1ULL << sf) * 1000000ULL / bw);
   int de = 1000 / (bw / (1L << sf)) > 16 ? 1 : 0; // library's integer math (SF11/125k: 16 -> off)
@@ -79,6 +79,12 @@ const float CALIB_MAX_ACCEL_VAR = 0.01f;   // PLACEHOLDER — justify in study; 
 const int CALIB_MAX_ATTEMPTS = 5;          // then boot with zero offsets (bounded, never hang)
 const bool IMU_LOG = false;                // bench: true prints accel-only vs filtered at 10 Hz
 const unsigned long IMU_LOG_MS = 100;
+
+// Capsize/knockdown alarm (P2.3), on the filtered tilt max(|roll|, |pitch|).
+constexpr float TILT_ALARM_DEG = 45.0f;          // PLACEHOLDER — justify in study
+const unsigned long TILT_ALARM_MS = 10000;   // PLACEHOLDER — justify in study (continuous)
+constexpr float TILT_REARM_HYST_DEG = 10.0f;     // PLACEHOLDER — justify in study (re-arm below 35 deg)
+const unsigned long TILT_REARM_MS = 5000;    // PLACEHOLDER — justify in study (continuous)
 // ===== end Phase 2 config =====
 
 // ---- MPU6050 setup ----
@@ -119,6 +125,86 @@ uint32_t sosBootTag = 0;   // bootId high half, so sosIds differ across reboots
 uint16_t sosCounter = 0;
 uint32_t sosId = 0;        // 0 = no active SOS
 unsigned long sosStart = 0;
+
+// sosType in the payload: what triggered the active event (0 when sos == 0).
+const uint8_t SOS_TYPE_NONE = 0, SOS_TYPE_BUTTON = 1, SOS_TYPE_TILT = 2, SOS_TYPE_WATER = 3;
+const char *const SOS_TYPE_LABEL[] = {"NONE", "PRESS", "AUTO_TILT", "WATER"};
+uint8_t sosType = SOS_TYPE_NONE;
+
+// Capsize/knockdown state machine, pure so it can be checked at compile time.
+// Tilt beyond TILT_ALARM_DEG continuously for TILT_ALARM_MS fires once; it
+// re-arms only after TILT_REARM_MS continuously below TILT_ALARM_DEG -
+// TILT_REARM_HYST_DEG, so rocking around the threshold cannot flood events.
+// One timer serves both states (they are exclusive).
+const int8_t TILT_EVENT_NONE = 0, TILT_EVENT_ALARM = 1, TILT_EVENT_REARM = 2;
+struct TiltState {
+  bool armed;
+  bool timing;
+  unsigned long since;
+  int8_t event;  // what this step did
+};
+constexpr TiltState tiltStep(TiltState s, float tilt, unsigned long now);  // Arduino auto-prototypes land above the struct
+
+constexpr TiltState tiltStep(TiltState s, float tilt, unsigned long now) {
+  s.event = TILT_EVENT_NONE;
+  bool beyond = s.armed ? tilt > TILT_ALARM_DEG : tilt >= TILT_ALARM_DEG - TILT_REARM_HYST_DEG;
+  if (s.armed != beyond) {  // armed & upright, or disarmed & still tilted: restart timer
+    s.timing = false;
+    return s;
+  }
+  if (!s.timing) {
+    s.timing = true;
+    s.since = now;
+    return s;
+  }
+  if (s.armed && now - s.since >= TILT_ALARM_MS) {
+    s.armed = false;
+    s.timing = false;
+    s.event = TILT_EVENT_ALARM;
+  } else if (!s.armed && now - s.since >= TILT_REARM_MS) {
+    s.armed = true;
+    s.timing = false;
+    s.event = TILT_EVENT_REARM;
+  }
+  return s;
+}
+
+// Compile-time check: feed a tilt profile at 100 Hz, return alarm count, or
+// with firstAlarmMs=true, the time of the first alarm (0 if none).
+constexpr float tiltProfile(int profile, unsigned long t) {
+  switch (profile) {
+    case 0: return 60.0f;                                         // hold beyond threshold
+    case 1: return t < 9000 ? 60.0f : 0.0f;                       // short tilt, 9 s
+    case 2: return (t / 1000) % 2 ? 50.0f : 40.0f;                // rocking 40/50 every 1 s
+    case 3: return t < 11000 ? 60.0f : (t < 31000 ? 40.0f : 60.0f); // stays above re-arm level
+    case 4: return t < 11000 ? 60.0f : (t < 17000 ? 0.0f : 60.0f);  // proper re-arm, tilt again
+    case 5: return t < 11000 ? -170.0f : 0.0f;                    // capsized (roll near 180)
+    default: return 0.0f;
+  }
+}
+constexpr unsigned long simulateTilt(int profile, unsigned long durationMs, bool firstAlarmMs) {
+  TiltState s = {true, false, 0, TILT_EVENT_NONE};
+  unsigned long alarms = 0;
+  for (unsigned long t = 0; t <= durationMs; t += 10) {
+    float tilt = tiltProfile(profile, t);
+    s = tiltStep(s, tilt < 0 ? -tilt : tilt, t);
+    if (s.event == TILT_EVENT_ALARM) {
+      if (firstAlarmMs) return t;
+      alarms++;
+    }
+  }
+  return firstAlarmMs ? 0 : alarms;
+}
+static_assert(simulateTilt(0, 60000, true) >= TILT_ALARM_MS && simulateTilt(0, 60000, true) <= TILT_ALARM_MS + 20,
+              "held tilt alarms after TILT_ALARM_MS");
+static_assert(simulateTilt(0, 60000, false) == 1, "held tilt alarms once, no flood");
+static_assert(simulateTilt(1, 60000, false) == 0, "9 s tilt does not alarm");
+static_assert(simulateTilt(2, 60000, false) == 0, "rocking around the threshold does not alarm");
+static_assert(simulateTilt(3, 60000, false) == 1, "no re-arm while above TILT_ALARM_DEG - hysteresis");
+static_assert(simulateTilt(4, 60000, false) == 2, "re-arms after TILT_REARM_MS below, then alarms again");
+static_assert(simulateTilt(5, 60000, false) == 1, "capsized (|roll| ~170) alarms");
+
+TiltState tiltState = {true, false, 0, TILT_EVENT_NONE};
 
 void IRAM_ATTR sosISR() {
   sosFlagRaw = true;
@@ -204,11 +290,13 @@ void loop() {
 
   checkSosButton();
   updateImu();
+  checkTiltAlarm();
   updateBattery();
 
   if (sosId && millis() - sosStart >= SOS_HOLD_MS) {
     Serial.printf("SOS window ended: sosId 0x%08lX\n", (unsigned long)sosId);
     sosId = 0;
+    sosType = SOS_TYPE_NONE;
   }
 
   if (millis() - lastSend >= (sosId ? SOS_REPEAT_MS : SEND_INTERVAL)) {
@@ -286,17 +374,41 @@ void checkSosButton() {
   // Edges while disarmed are release bounce or a held button: ignore.
   if (reading != LOW || debouncedSosState != HIGH) return;
   debouncedSosState = LOW;
+  raiseSos(SOS_TYPE_BUTTON);
+}
 
+// The ONE SOS transport for the button and every automatic alarm: same sosId
+// generation, latch window, repeat rate and TX priority.
+// Rule for a trigger while a window is active: no new sosId and the event's
+// sosType does NOT change (first trigger wins). The backend stores one type
+// per event (sos_events.sos_type), so a mid-window change could not be shown;
+// the extra trigger is only logged on Serial.
+void raiseSos(uint8_t type) {
   if (sosId) {
-    Serial.printf("SOS press joined active event 0x%08lX\n", (unsigned long)sosId);
+    Serial.printf("SOS %s joined active event 0x%08lX (event type stays %s)\n",
+                  SOS_TYPE_LABEL[type], (unsigned long)sosId, SOS_TYPE_LABEL[sosType]);
     return;
   }
   sosId = sosBootTag | ++sosCounter;
   if (sosId == sosBootTag) sosId = sosBootTag | ++sosCounter; // skip low half 0 on wrap
+  sosType = type;
   sosStart = millis();
-  lastSend = sosStart;  // repeat cadence counts from this press
+  lastSend = sosStart;  // repeat cadence counts from this trigger
   sendPending = true;   // send on the next free radio slot
-  Serial.printf("SOS PRESS: new sosId 0x%08lX\n", (unsigned long)sosId);
+  Serial.printf("SOS %s: new sosId 0x%08lX\n", SOS_TYPE_LABEL[type], (unsigned long)sosId);
+}
+
+void checkTiltAlarm() {
+  float tilt = max(fabsf(filtRoll), fabsf(filtPitch));
+  tiltState = tiltStep(tiltState, tilt, millis());
+  if (tiltState.event == TILT_EVENT_ALARM) {
+    Serial.printf("TILT ALARM at %lu ms: %.1f deg > %.1f for %lu ms\n",
+                  millis(), tilt, TILT_ALARM_DEG, TILT_ALARM_MS);
+    raiseSos(SOS_TYPE_TILT);
+  } else if (tiltState.event == TILT_EVENT_REARM) {
+    Serial.printf("TILT RE-ARMED at %lu ms: %.1f deg < %.1f for %lu ms\n",
+                  millis(), tilt, TILT_ALARM_DEG - TILT_REARM_HYST_DEG, TILT_REARM_MS);
+  }
 }
 
 // Runs in setup() only (blocking is fine there). A calibration taken while the
@@ -440,14 +552,15 @@ void trySendPacket() {
   packet += String(pitch, 1) + ",";
   packet += seaCondition + ",";
   packet += sosId ? "1," : "0,";
-  // Fields 10-16 appended; fields 1-9 keep their order for old parsers.
+  // Fields 10-17 appended; fields 1-9 keep their order for old parsers.
   packet += String(seq++) + ",";
   packet += String(fixAgeMs) + ",";
   packet += String(sosId) + ",";
   packet += String(gpsUtc) + ",";
   packet += String(bootId) + ",";
   packet += String(battV, 2) + ",";
-  packet += battLow ? "1" : "0";
+  packet += battLow ? "1," : "0,";
+  packet += String(sosType);
   if (packet.length() > LORA_MAX_PAYLOAD) Serial.println("WARNING: packet exceeds LORA_MAX_PAYLOAD, airtime budget invalid");
 
   LoRa.print(packet);

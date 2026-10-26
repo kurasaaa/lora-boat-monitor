@@ -386,6 +386,9 @@
   }
 
   function fmtTs(t){ return t ? new Date(t*1000).toLocaleTimeString() : '—'; }
+  // sos_type from the boat; null for firmware that predates it.
+  const SOS_CAUSES = {1:'SOS button', 2:'AUTO: capsize / knockdown (tilt)', 3:'AUTO: water ingress'};
+  function sosCause(ev){ return ev.sos_type == null ? 'SOS button (legacy firmware)' : (SOS_CAUSES[ev.sos_type] || `type ${ev.sos_type}`); }
 
   function showEmergencyOverlay(ev){
     // The boat sends 0,0 when it has no fix.
@@ -394,11 +397,12 @@
     const lonTxt = noFix ? 'NO FIX' : fmt(ev.lng,6);
     document.getElementById('emBoat').textContent = `${document.getElementById('boatName').textContent.split('—')[0].trim()} · Boat ${ev.boat_id}`;
     document.getElementById('emCoords').textContent = `LAT ${latTxt} · LON ${lonTxt}`;
+    document.getElementById('emTitle').textContent = `EMERGENCY — ${sosCause(ev)}`;
     document.getElementById('emergencyOverlay').classList.remove('hidden');
     document.getElementById('ackBanner').classList.remove('show');
     document.getElementById('cardLat').classList.add('alert');
     document.getElementById('cardLon').classList.add('alert');
-    addLog(`🚨 <b>SOS ACTIVATED</b> (event ${ev.id}, sosId ${ev.sos_id ?? 'legacy'}) — position ${latTxt}, ${lonTxt}`, 'danger');
+    addLog(`🚨 <b>SOS ACTIVATED</b> — ${sosCause(ev)} (event ${ev.id}, sosId ${ev.sos_id ?? 'legacy'}) — position ${latTxt}, ${lonTxt}`, 'danger');
     beep();
   }
 

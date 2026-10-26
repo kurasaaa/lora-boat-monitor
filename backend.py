@@ -44,8 +44,10 @@ last_sos_state = False  # edge detection for legacy 9-field packets (no sosId)
 # SOS latch: an sos_events row with ack_ts NULL is an active SOS. It is created
 # on a NEW sosId and cleared only by an operator via POST /sos/ack, never by the
 # boat's sos=0 (the boat stops repeating after its 30 s window).
-SOS_EVENT_COLUMNS = ["id", "ts", "boat_id", "lat", "lng", "sos_id",
+SOS_EVENT_COLUMNS = ["id", "ts", "boat_id", "lat", "lng", "sos_id", "sos_type",
                      "received_ts", "stored_ts", "displayed_ts", "ack_ts"]
+# sos_type values from the boat. One type per event: the trigger that created it.
+SOS_TYPES = {0: "none", 1: "button", 2: "auto_tilt", 3: "water"}
 
 
 def finite_float(text):
@@ -66,8 +68,9 @@ APPENDED_FIELDS = [
     ("boot_id", int),                    # 14 fields
     ("batt_v", finite_float),            # volts, -1 = not measured yet
     ("batt_low", int),                   # 16 fields
+    ("sos_type", int),                   # 17 fields; see SOS_TYPES
 ]
-VALID_FIELD_COUNTS = (LEGACY_FIELDS, 13, 14, 16)
+VALID_FIELD_COUNTS = (LEGACY_FIELDS, 13, 14, 16, 17)
 
 # packets table columns, in insert order (also returned by /history).
 PACKET_COLUMNS = ["ts", "boat_id", "gps_fix", "lat", "lng", "speed_kmph", "roll", "pitch",
@@ -114,7 +117,8 @@ def init_db():
                 ("packets", "boot_id", "INTEGER"),
                 ("packets", "arrival_ts", "REAL"), ("packets", "age_ms", "INTEGER"),
                 ("packets", "batt_v", "REAL"), ("packets", "batt_low", "INTEGER"),
-                ("sos_events", "sos_id", "INTEGER"),
+                ("packets", "sos_type", "INTEGER"),
+                ("sos_events", "sos_id", "INTEGER"), ("sos_events", "sos_type", "INTEGER"),
                 ("sos_events", "received_ts", "REAL"), ("sos_events", "stored_ts", "REAL"),
                 ("sos_events", "displayed_ts", "REAL"), ("sos_events", "ack_ts", "REAL")]:
             try:
@@ -340,13 +344,14 @@ def log_sos_event_if_new(data):
                 (data["boat_id"], data["sos_id"])).fetchone():
             return False
         db_conn.execute(
-            "INSERT INTO sos_events (ts, boat_id, lat, lng, sos_id, received_ts, stored_ts) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO sos_events (ts, boat_id, lat, lng, sos_id, sos_type, received_ts, stored_ts) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (data["ts"], data["boat_id"], data["lat"], data["lng"], data["sos_id"],
-             data["arrival_ts"], time.time())
+             data["sos_type"], data["arrival_ts"], time.time())
         )
         db_conn.commit()
-    print("SOS EVENT LOGGED:", data["boat_id"], data["sos_id"], data["lat"], data["lng"])
+    print("SOS EVENT LOGGED:", data["boat_id"], data["sos_id"],
+          SOS_TYPES.get(data["sos_type"], data["sos_type"]), data["lat"], data["lng"])
     return True
 
 
@@ -357,9 +362,10 @@ def notify_sos_webhook(data):
         requests.post(
             SOS_WEBHOOK_URL,
             json={
-                "text": f"SOS from {data['boat_id']} at "
-                        f"{data['lat']:.6f}, {data['lng']:.6f}",
+                "text": f"SOS ({SOS_TYPES.get(data['sos_type'], 'unknown')}) from "
+                        f"{data['boat_id']} at {data['lat']:.6f}, {data['lng']:.6f}",
                 "boat_id": data["boat_id"],
+                "sos_type": data["sos_type"],
                 "lat": data["lat"],
                 "lng": data["lng"],
                 "ts": data["ts"],

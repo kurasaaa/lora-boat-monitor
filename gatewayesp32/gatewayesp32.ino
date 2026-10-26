@@ -16,11 +16,11 @@ const int  LORA_SF       = 9;
 const long LORA_BW       = 125000;
 const int  LORA_TX_POWER = 17;            // dBm; check against NTC limits for the band/module
 const unsigned long SEND_INTERVAL = 2000; // boat periodic TX interval, ms
-const int  LORA_MAX_PAYLOAD = 112;        // bytes; longest packet the boat builds (worst case 111)
+const int  LORA_MAX_PAYLOAD = 114;        // bytes; longest packet the boat builds (worst case 113)
 
 // Time on air, Semtech AN1200.13: CR 4/5, explicit header, CRC on, 8-symbol
 // preamble, LDRO exactly as LoRa.setLdoFlag() decides it.
-// SF9/125 kHz, 112 B -> 4.096 ms/symbol, 12.25 + 138 symbols ~= 615 ms.
+// SF9/125 kHz, 114 B -> 4.096 ms/symbol, 12.25 + 138 symbols ~= 615 ms.
 constexpr uint32_t loraAirtimeMs(int sf, long bw, int payloadLen) {
   uint32_t tsymUs = (uint32_t)((1ULL << sf) * 1000000ULL / bw);
   int de = 1000 / (bw / (1L << sf)) > 16 ? 1 : 0; // library's integer math (SF11/125k: 16 -> off)
