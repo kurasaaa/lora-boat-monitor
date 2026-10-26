@@ -48,15 +48,23 @@ bool mdnsStarted = false;
 // stay under the RX symbol timeout so the radio is still listening after it.
 const uint16_t HTTP_TIMEOUT_MS = 1500;
 const uint32_t MDNS_TIMEOUT_MS = 500;
+const uint32_t PROBE_TIMEOUT_MS = 500;  // TCP connect only, used while the backend is down
+const int DRAIN_PER_LOOP = 1;           // POSTs per loop() once the backend is up
 const uint32_t RX_SYMB_TIMEOUT_MS = 1023UL * (1UL << LORA_SF) * 1000 / LORA_BW; // ~4190 ms @ SF9
-static_assert(2 * HTTP_TIMEOUT_MS + MDNS_TIMEOUT_MS < RX_SYMB_TIMEOUT_MS,
-              "worst-case blocking forward must fit inside the RX symbol timeout");
+static_assert(DRAIN_PER_LOOP * 2 * HTTP_TIMEOUT_MS < RX_SYMB_TIMEOUT_MS,
+              "worst-case drain (connect + read per POST) must fit inside the RX symbol timeout");
+static_assert(MDNS_TIMEOUT_MS + PROBE_TIMEOUT_MS < RX_SYMB_TIMEOUT_MS,
+              "worst-case probe must fit inside the RX symbol timeout");
 
-// Bounded backoff after a connection failure (code <= 0); reset on success.
+// Outage handling: after a connection failure (code <= 0) the backend is
+// "down". While down, packets are only enqueued (no POSTs); when the backoff
+// timer expires a cheap probe runs (mDNS if unresolved, then a TCP connect).
+// Only a successful probe resumes draining. Backoff 1/2/5/10 s, reset on success.
 const unsigned long BACKOFF_MS[] = {1000, 2000, 5000, 10000};
 int failStreak = 0;
+bool backendDown = false;
 unsigned long lastFailMs = 0;
-unsigned long backoffMs = 0;  // 0 = not backing off
+unsigned long backoffMs = 0;
 
 const unsigned long WIFI_RETRY_MS = 30000;
 unsigned long lastWifiRetry = 0;
@@ -64,7 +72,7 @@ const unsigned long STATUS_INTERVAL_MS = 10000;
 unsigned long lastStatus = 0;
 
 // RAM ring buffer of received packets awaiting forward, drained oldest-first,
-// one POST per loop() so radio polling continues between POSTs. Every packet
+// DRAIN_PER_LOOP POSTs per loop() so radio polling continues between POSTs. Every packet
 // goes through it; "queued" marks one that had to wait. Contents are LOST on
 // gateway power loss or reboot.
 struct QueuedPacket {
@@ -79,7 +87,7 @@ int qHead = 0, qCount = 0;
 int forwardToBackend(const QueuedPacket &p);  // Arduino auto-prototypes land above the struct
 
 uint32_t forwardedCount = 0;  // POST answered 2xx/3xx
-uint32_t failedCount = 0;     // POST attempts with connection failure (packet kept)
+uint32_t failedCount = 0;     // POST or probe attempts with connection failure (packet kept)
 uint32_t droppedCount = 0;    // overflow: oldest packet discarded
 uint32_t rejectedCount = 0;   // backend answered >= 400: packet discarded, backend not marked dead
 uint32_t invalidCount = 0;    // radio payload unsafe to embed in JSON
@@ -149,7 +157,7 @@ void pollRadio() {
 }
 
 void enqueue(const String &raw, int rssi, unsigned long rxMs) {
-  bool queued = qCount > 0 || WiFi.status() != WL_CONNECTED;
+  bool queued = qCount > 0 || backendDown || WiFi.status() != WL_CONNECTED;
   if (qCount == QUEUE_CAP) {
     qHead = (qHead + 1) % QUEUE_CAP;
     qCount--;
@@ -162,12 +170,27 @@ void enqueue(const String &raw, int rssi, unsigned long rxMs) {
 
 void drainQueue() {
   if (qCount == 0 || WiFi.status() != WL_CONNECTED) return;
-  if (backoffMs && millis() - lastFailMs < backoffMs) return;
 
-  QueuedPacket &p = queueBuf[qHead];
-  int code = (backendResolved || resolveBackend()) ? forwardToBackend(p) : 0;
+  if (backendDown) {
+    if (millis() - lastFailMs < backoffMs) return;  // enqueue only until the timer expires
+    if (!(backendResolved || resolveBackend()) || !probeBackend()) {
+      markBackendDown();
+      return;
+    }
+    backendDown = false;
+    failStreak = 0;
+    Serial.printf("Backend reachable again, draining %d queued\n", qCount);
+  } else if (!backendResolved && !resolveBackend()) {
+    markBackendDown();
+    return;
+  }
 
-  if (code > 0) {
+  for (int n = 0; n < DRAIN_PER_LOOP && qCount > 0; n++) {
+    int code = forwardToBackend(queueBuf[qHead]);
+    if (code <= 0) {
+      markBackendDown();  // packet stays at the head
+      return;
+    }
     if (code >= 400) {
       // Backend is up but refused this packet; retrying would block the queue.
       rejectedCount++;
@@ -177,21 +200,27 @@ void drainQueue() {
     queueBuf[qHead].raw = String();
     qHead = (qHead + 1) % QUEUE_CAP;
     qCount--;
-    failStreak = 0;
-    backoffMs = 0;
-    return;
   }
+}
 
-  // Connection failure (or unresolved): keep the packet, re-resolve now, back off.
+// Connection failure or unresolved name: keep everything queued, mark the
+// head as having waited, force a fresh mDNS lookup at the next probe, back off.
+void markBackendDown() {
   failedCount++;
-  p.queued = true;
-  if (backendResolved) {
-    backendResolved = false;
-    resolveBackend();
-  }
+  if (qCount > 0) queueBuf[qHead].queued = true;
+  backendDown = true;
+  backendResolved = false;
   lastFailMs = millis();
   backoffMs = BACKOFF_MS[failStreak];
   if (failStreak < 3) failStreak++;
+}
+
+bool probeBackend() {
+  WiFiClient client;
+  bool ok = client.connect(backendIP, 5000, PROBE_TIMEOUT_MS);
+  client.stop();
+  if (!ok) Serial.println("Probe failed: backend " + backendIP.toString() + ":5000 not accepting");
+  return ok;
 }
 
 void maintainWifi() {
@@ -244,6 +273,7 @@ int forwardToBackend(const QueuedPacket &p) {
 
   String json = "{\"raw\":\"" + p.raw + "\",\"rssi\":" + String(p.rssi) +
                 ",\"rx_ms\":" + String(p.rxMs) +
+                ",\"age_ms\":" + String(millis() - p.rxMs) +  // time spent in this gateway
                 ",\"queued\":" + (p.queued ? "true" : "false") + "}";
   int responseCode = http.POST(json);
 
@@ -262,7 +292,7 @@ void printStatus() {
   lastStatus = millis();
   Serial.printf("STATUS wifi=%s backend=%s queue=%d/%d fwd=%lu fail=%lu drop=%lu rej=%lu bad=%lu\n",
                 WiFi.status() == WL_CONNECTED ? "up" : "down",
-                backendResolved ? backendIP.toString().c_str() : "unresolved",
+                backendDown ? "down" : backendResolved ? backendIP.toString().c_str() : "unresolved",
                 qCount, QUEUE_CAP,
                 (unsigned long)forwardedCount, (unsigned long)failedCount,
                 (unsigned long)droppedCount, (unsigned long)rejectedCount,
