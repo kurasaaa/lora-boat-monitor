@@ -3,6 +3,7 @@
 #include <WiFiManager.h>
 #include <ESPmDNS.h>
 #include <HTTPClient.h>
+#include "secrets.h"  // copy secrets.example.h to secrets.h (gitignored) and edit
 
 #define LORA_SS   5
 #define LORA_RST  14
@@ -36,15 +37,52 @@ static_assert(LORA_AIRTIME_MS * 2 < SEND_INTERVAL,
               "airtime x2 safety factor must be below SEND_INTERVAL: lower SF or raise interval");
 // ===== end shared radio config =====
 
+static_assert(sizeof(GATEWAY_AP_PASSWORD) - 1 >= 8, "GATEWAY_AP_PASSWORD needs >= 8 chars (WPA2)");
+
 WiFiManager wm;
 IPAddress backendIP;
 bool backendResolved = false;
+bool mdnsStarted = false;
 
-unsigned long lastMdnsCheck = 0;
-// Re-check mDNS periodically instead of once — the laptop's IP can change
-// (DHCP renewal, sleep/wake, reconnecting to a different AP) and we don't
-// want to keep POSTing to a stale, dead address forever.
-const unsigned long MDNS_RECHECK_INTERVAL = 30000;
+// Everything below that blocks loop() (HTTP connect + read, mDNS query) must
+// stay under the RX symbol timeout so the radio is still listening after it.
+const uint16_t HTTP_TIMEOUT_MS = 1500;
+const uint32_t MDNS_TIMEOUT_MS = 500;
+const uint32_t RX_SYMB_TIMEOUT_MS = 1023UL * (1UL << LORA_SF) * 1000 / LORA_BW; // ~4190 ms @ SF9
+static_assert(2 * HTTP_TIMEOUT_MS + MDNS_TIMEOUT_MS < RX_SYMB_TIMEOUT_MS,
+              "worst-case blocking forward must fit inside the RX symbol timeout");
+
+// Bounded backoff after a connection failure (code <= 0); reset on success.
+const unsigned long BACKOFF_MS[] = {1000, 2000, 5000, 10000};
+int failStreak = 0;
+unsigned long lastFailMs = 0;
+unsigned long backoffMs = 0;  // 0 = not backing off
+
+const unsigned long WIFI_RETRY_MS = 30000;
+unsigned long lastWifiRetry = 0;
+const unsigned long STATUS_INTERVAL_MS = 10000;
+unsigned long lastStatus = 0;
+
+// RAM ring buffer of received packets awaiting forward, drained oldest-first,
+// one POST per loop() so radio polling continues between POSTs. Every packet
+// goes through it; "queued" marks one that had to wait. Contents are LOST on
+// gateway power loss or reboot.
+struct QueuedPacket {
+  String raw;
+  int rssi;
+  unsigned long rxMs;  // gateway millis() at receive
+  bool queued;
+};
+const int QUEUE_CAP = 32;
+QueuedPacket queueBuf[QUEUE_CAP];
+int qHead = 0, qCount = 0;
+int forwardToBackend(const QueuedPacket &p);  // Arduino auto-prototypes land above the struct
+
+uint32_t forwardedCount = 0;  // POST answered 2xx/3xx
+uint32_t failedCount = 0;     // POST attempts with connection failure (packet kept)
+uint32_t droppedCount = 0;    // overflow: oldest packet discarded
+uint32_t rejectedCount = 0;   // backend answered >= 400: packet discarded, backend not marked dead
+uint32_t invalidCount = 0;    // radio payload unsafe to embed in JSON
 
 void setup() {
   Serial.begin(115200);
@@ -59,87 +97,175 @@ void setup() {
   LoRa.setSignalBandwidth(LORA_BW);
   LoRa.setTxPower(LORA_TX_POWER);
   LoRa.enableCrc();
+  // parsePacket() uses RX_SINGLE: the chip stops listening after RegSymbTimeout
+  // symbols with no preamble (default 100, ~410 ms @ SF9) until the next
+  // parsePacket(). Max it (1023) so a blocking POST doesn't leave the radio deaf.
+  // RX-only setting (0x1E bits 1-0 + 0x1F), so it is not in the shared block.
+  loraWriteReg(0x1E, loraReadReg(0x1E) | 0x03);
+  loraWriteReg(0x1F, 0xFF);
   Serial.println("LoRa init OK, listening...");
   printRadioConfig();
 
-  // Opens "Gateway-Setup" hotspot with a form if no saved WiFi is found
-  bool connected = wm.autoConnect("Gateway-Setup");
-  if (!connected) {
-    Serial.println("WiFi failed, restarting...");
-    ESP.restart();
+  // Setup hotspot (password from secrets.h) only if saved WiFi fails; gives
+  // up after 180 s so LoRa reception continues and WiFi is retried in loop().
+  // If WiFi was never configured, reboot the gateway to reopen the portal.
+  wm.setConfigPortalTimeout(180);
+  if (!wm.autoConnect("Gateway-Setup", GATEWAY_AP_PASSWORD)) {
+    Serial.println("WiFi not connected after portal timeout; receiving LoRa, retrying WiFi");
   }
-  Serial.println("WiFi connected: " + WiFi.localIP().toString());
-
-  if (!MDNS.begin("gateway1")) {
-    Serial.println("mDNS setup failed");
-  }
-
-  resolveBackend();
+  maintainWifi();
 }
 
 void loop() {
-  // Re-resolve on a timer, not just once, in case the backend's IP changes
-  if (millis() - lastMdnsCheck > MDNS_RECHECK_INTERVAL) {
+  pollRadio();
+  maintainWifi();
+  drainQueue();
+  printStatus();
+}
+
+void pollRadio() {
+  int packetSize = LoRa.parsePacket();
+  if (!packetSize) return;
+
+  unsigned long rxMs = millis();
+  String received = "";
+  while (LoRa.available()) {
+    received += (char)LoRa.read();
+  }
+  int rssi = LoRa.packetRssi();
+  Serial.println("Received: " + received + " | RSSI: " + String(rssi));
+
+  // Trust boundary: anyone on this frequency can transmit. The payload is
+  // embedded raw in JSON, so only printable ASCII without quote/backslash passes.
+  for (unsigned int i = 0; i < received.length(); i++) {
+    char c = received[i];
+    if (c < 32 || c > 126 || c == '"' || c == '\\') {
+      invalidCount++;
+      Serial.println("Dropped: payload has characters unsafe for JSON");
+      return;
+    }
+  }
+  enqueue(received, rssi, rxMs);
+}
+
+void enqueue(const String &raw, int rssi, unsigned long rxMs) {
+  bool queued = qCount > 0 || WiFi.status() != WL_CONNECTED;
+  if (qCount == QUEUE_CAP) {
+    qHead = (qHead + 1) % QUEUE_CAP;
+    qCount--;
+    droppedCount++;
+    Serial.println("Queue full: dropped oldest packet");
+  }
+  queueBuf[(qHead + qCount) % QUEUE_CAP] = {raw, rssi, rxMs, queued};
+  qCount++;
+}
+
+void drainQueue() {
+  if (qCount == 0 || WiFi.status() != WL_CONNECTED) return;
+  if (backoffMs && millis() - lastFailMs < backoffMs) return;
+
+  QueuedPacket &p = queueBuf[qHead];
+  int code = (backendResolved || resolveBackend()) ? forwardToBackend(p) : 0;
+
+  if (code > 0) {
+    if (code >= 400) {
+      // Backend is up but refused this packet; retrying would block the queue.
+      rejectedCount++;
+    } else {
+      forwardedCount++;
+    }
+    queueBuf[qHead].raw = String();
+    qHead = (qHead + 1) % QUEUE_CAP;
+    qCount--;
+    failStreak = 0;
+    backoffMs = 0;
+    return;
+  }
+
+  // Connection failure (or unresolved): keep the packet, re-resolve now, back off.
+  failedCount++;
+  p.queued = true;
+  if (backendResolved) {
+    backendResolved = false;
     resolveBackend();
   }
-
-  int packetSize = LoRa.parsePacket();
-  if (packetSize) {
-    String received = "";
-    while (LoRa.available()) {
-      received += (char)LoRa.read();
-    }
-
-    int rssi = LoRa.packetRssi();
-    Serial.println("Received: " + received + " | RSSI: " + String(rssi));
-
-    if (backendResolved && WiFi.status() == WL_CONNECTED) {
-      forwardToBackend(received, rssi);
-    } else {
-      Serial.println("Backend not reachable, skipping forward (add SD buffering later if this happens often)");
-    }
-  }
+  lastFailMs = millis();
+  backoffMs = BACKOFF_MS[failStreak];
+  if (failStreak < 3) failStreak++;
 }
 
-void resolveBackend() {
-  lastMdnsCheck = millis();
-  IPAddress ip = MDNS.queryHost("boatserver");
-  if (ip.toString() != "0.0.0.0") {
-    if (!backendResolved || ip != backendIP) {
-      Serial.println("Backend found at: " + ip.toString());
+void maintainWifi() {
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!mdnsStarted) {
+      Serial.println("WiFi connected: " + WiFi.localIP().toString());
+      mdnsStarted = true;
+      if (!MDNS.begin("gateway1")) {
+        Serial.println("mDNS setup failed");
+      }
+      resolveBackend();
     }
-    backendIP = ip;
-    backendResolved = true;
-  } else {
+    return;
+  }
+  if (millis() - lastWifiRetry < WIFI_RETRY_MS) return;
+  lastWifiRetry = millis();
+  Serial.println("WiFi down, retrying with saved credentials");
+  WiFi.mode(WIFI_STA);
+  WiFi.begin();  // non-blocking; uses credentials saved by WiFiManager
+}
+
+bool resolveBackend() {
+  if (!mdnsStarted) return false;
+  IPAddress ip = MDNS.queryHost("boatserver", MDNS_TIMEOUT_MS);
+  if (ip == IPAddress(0, 0, 0, 0)) {
     backendResolved = false;
+    return false;
   }
+  if (!backendResolved || ip != backendIP) {
+    Serial.println("Backend found at: " + ip.toString());
+  }
+  backendIP = ip;
+  backendResolved = true;
+  return true;
 }
 
-void forwardToBackend(String payload, int rssi) {
+int forwardToBackend(const QueuedPacket &p) {
   HTTPClient http;
   String url = "http://" + backendIP.toString() + ":5000/data";
 
   http.begin(url);
-  http.setTimeout(8000);
+  http.setConnectTimeout(HTTP_TIMEOUT_MS);
+  http.setTimeout(HTTP_TIMEOUT_MS);
   http.addHeader("Content-Type", "application/json");
 
-  String json = "{\"raw\":\"" + payload + "\",\"rssi\":" + String(rssi) + "}";
+  String json = "{\"raw\":\"" + p.raw + "\",\"rssi\":" + String(p.rssi) +
+                ",\"rx_ms\":" + String(p.rxMs) +
+                ",\"queued\":" + (p.queued ? "true" : "false") + "}";
   int responseCode = http.POST(json);
 
   if (responseCode <= 0) {
     Serial.println("Forward failed: " + http.errorToString(responseCode) + " (url=" + url + ")");
-    // Force a re-resolve next loop in case the IP went stale
-    backendResolved = false;
   } else {
-    Serial.println("Forward OK: " + String(responseCode));
+    Serial.println("Forward " + String(responseCode) + (p.queued ? " (queued)" : ""));
   }
 
   http.end();
+  return responseCode;
 }
 
+void printStatus() {
+  if (millis() - lastStatus < STATUS_INTERVAL_MS) return;
+  lastStatus = millis();
+  Serial.printf("STATUS wifi=%s backend=%s queue=%d/%d fwd=%lu fail=%lu drop=%lu rej=%lu bad=%lu\n",
+                WiFi.status() == WL_CONNECTED ? "up" : "down",
+                backendResolved ? backendIP.toString().c_str() : "unresolved",
+                qCount, QUEUE_CAP,
+                (unsigned long)forwardedCount, (unsigned long)failedCount,
+                (unsigned long)droppedCount, (unsigned long)rejectedCount,
+                (unsigned long)invalidCount);
+}
 
-// LoRa 0.8.0 keeps its register getters private, so read back over SPI
-// directly (same settings the library uses) to show what the chip really has.
+// LoRa 0.8.0 keeps its register access private, so read/write over SPI
+// directly (same settings the library uses).
 uint8_t loraReadReg(uint8_t addr) {
   SPI.beginTransaction(SPISettings(8E6, MSBFIRST, SPI_MODE0));
   digitalWrite(LORA_SS, LOW);
@@ -148,6 +274,15 @@ uint8_t loraReadReg(uint8_t addr) {
   digitalWrite(LORA_SS, HIGH);
   SPI.endTransaction();
   return v;
+}
+
+void loraWriteReg(uint8_t addr, uint8_t value) {
+  SPI.beginTransaction(SPISettings(8E6, MSBFIRST, SPI_MODE0));
+  digitalWrite(LORA_SS, LOW);
+  SPI.transfer(addr | 0x80);
+  SPI.transfer(value);
+  digitalWrite(LORA_SS, HIGH);
+  SPI.endTransaction();
 }
 
 void printRadioConfig() {

@@ -44,4 +44,11 @@ assert backend.latest_data["seq"] == 11
 
 rows = client.get("/history").get_json()
 assert [r["seq"] for r in rows][:2] == [11, 10], rows[:2]
+assert rows[0]["queued"] is None and rows[0]["rx_ms"] is None  # old gateway JSON
+
+# Gateway fields from the hardened gateway.
+client.post("/data", json={"raw": "B1,1,14.1,121.6,0.0,1.0,2.0,calm,0,13,150,0,12346178",
+                           "rssi": -90, "rx_ms": 123456, "queued": True})
+row = client.get("/history?limit=1").get_json()[0]
+assert row["seq"] == 13 and row["rx_ms"] == 123456 and row["queued"] == 1, row
 print("backend parser self-check OK")

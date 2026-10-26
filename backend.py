@@ -76,6 +76,7 @@ def init_db():
         # databases that already have them.
         for table, column in [("packets", "seq"), ("packets", "fix_age_ms"),
                               ("packets", "sos_id"), ("packets", "gps_utc"),
+                              ("packets", "rx_ms"), ("packets", "queued"),
                               ("sos_events", "sos_id")]:
             try:
                 db_conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} INTEGER")
@@ -96,6 +97,10 @@ def receive_data():
     payload = request.get_json(silent=True) or {}
     raw = payload.get("raw", "")
     rssi = payload.get("rssi")
+    # From the gateway: its millis() at radio receive, and whether the packet
+    # waited in its RAM queue (backend/Wi-Fi outage). Absent from old gateways.
+    rx_ms = payload.get("rx_ms")
+    queued = payload.get("queued")
 
     parts = raw.split(",")
     if len(parts) in (LEGACY_FIELDS, EXTENDED_FIELDS):
@@ -125,6 +130,8 @@ def receive_data():
                 "sos": parts[8] == "1",
                 "rssi": rssi,
                 "last_seen": last_seen_time,
+                "rx_ms": rx_ms,
+                "queued": queued,
                 **ext,
             })
             print("Updated:", latest_data)
@@ -180,7 +187,8 @@ def get_history():
         rows = db_conn.execute(
             """
             SELECT ts, boat_id, gps_fix, lat, lng, speed_kmph, roll, pitch,
-                   sea_condition, sos, rssi, seq, fix_age_ms, sos_id, gps_utc
+                   sea_condition, sos, rssi, seq, fix_age_ms, sos_id, gps_utc,
+                   rx_ms, queued
             FROM packets
             ORDER BY ts DESC
             LIMIT ?
@@ -190,7 +198,7 @@ def get_history():
 
     columns = ["ts", "boat_id", "gps_fix", "lat", "lng", "speed_kmph",
                "roll", "pitch", "sea_condition", "sos", "rssi",
-               "seq", "fix_age_ms", "sos_id", "gps_utc"]
+               "seq", "fix_age_ms", "sos_id", "gps_utc", "rx_ms", "queued"]
     history = [dict(zip(columns, row)) for row in rows]
     return jsonify(history)
 
@@ -223,15 +231,18 @@ def log_packet(data):
             """
             INSERT INTO packets
                 (ts, boat_id, gps_fix, lat, lng, speed_kmph, roll, pitch,
-                 sea_condition, sos, rssi, seq, fix_age_ms, sos_id, gps_utc)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 sea_condition, sos, rssi, seq, fix_age_ms, sos_id, gps_utc,
+                 rx_ms, queued)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 data["last_seen"], data["boat_id"], int(data["gps_fix"]),
                 data["lat"], data["lng"], data["speed_kmph"],
                 data["roll"], data["pitch"], data["sea_condition"],
                 int(data["sos"]), data["rssi"],
-                data["seq"], data["fix_age_ms"], data["sos_id"], data["gps_utc"]
+                data["seq"], data["fix_age_ms"], data["sos_id"], data["gps_utc"],
+                data["rx_ms"],
+                None if data["queued"] is None else int(bool(data["queued"]))
             )
         )
         db_conn.commit()
