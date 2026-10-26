@@ -72,7 +72,9 @@ compile-only or static review, plus the backend parser self-check
 - **Pass/fail:** report median and max. Fail if any trial is > 5 s.
 - **Cross-check:** `gpsUtc` in the packet vs GPS-disciplined clock in frame (optional).
   `gpsUtc` is the time of the last NMEA sentence, not the TX instant, so it can be up to ~1 s stale.
-  Don't use the backend `ts` after an outage, because drained packets all get arrival time.
+  Use it only when `gps_fix=1` and `fix_age_ms < 3000`.
+  Backend `ts` = `arrival_ts − age_ms` (time the gateway heard the packet, corrected for gateway queueing).
+  `arrival_ts` is the raw backend arrival time. Use `ts`, not `arrival_ts`, for any analysis spanning an outage.
 - **CSV `sos_latency.csv`:** `git_hash,trial,fps,press_frame,alert_frame,latency_ms,notes`
 
 ### M4 — Backend-outage recovery

@@ -51,6 +51,9 @@ LEGACY_FIELDS = 9
 EXTENDED_FIELDS = 13
 BOOT_ID_FIELDS = 14
 
+# Sanity bound on the gateway's age_ms (/data is unauthenticated on the LAN).
+MAX_GATEWAY_AGE_MS = 24 * 3600 * 1000
+
 
 def init_db():
     with db_lock:
@@ -86,6 +89,7 @@ def init_db():
                 ("packets", "sos_id", "INTEGER"), ("packets", "gps_utc", "INTEGER"),
                 ("packets", "rx_ms", "INTEGER"), ("packets", "queued", "INTEGER"),
                 ("packets", "boot_id", "INTEGER"),
+                ("packets", "arrival_ts", "REAL"), ("packets", "age_ms", "INTEGER"),
                 ("sos_events", "sos_id", "INTEGER"),
                 ("sos_events", "received_ts", "REAL"), ("sos_events", "stored_ts", "REAL"),
                 ("sos_events", "displayed_ts", "REAL"), ("sos_events", "ack_ts", "REAL")]:
@@ -111,13 +115,20 @@ def dashboard():
 def receive_data():
     global last_seen_time, trip_start_time, last_sos_state
 
+    arrival_ts = time.time()
     payload = request.get_json(silent=True) or {}
     raw = payload.get("raw", "")
     rssi = payload.get("rssi")
-    # From the gateway: its millis() at radio receive, and whether the packet
-    # waited in its RAM queue (backend/Wi-Fi outage). Absent from old gateways.
+    # From the gateway: its millis() at radio receive, whether the packet
+    # waited in its RAM queue, and how long it spent there (age_ms, measured
+    # at POST time). Absent from old gateways.
     rx_ms = payload.get("rx_ms")
     queued = payload.get("queued")
+    age_ms = payload.get("age_ms")
+    if age_ms is not None and not (isinstance(age_ms, int) and not isinstance(age_ms, bool)
+                                   and 0 <= age_ms <= MAX_GATEWAY_AGE_MS):
+        print("Ignoring implausible age_ms:", age_ms)
+        age_ms = None
 
     parts = raw.split(",")
     if len(parts) not in (LEGACY_FIELDS, EXTENDED_FIELDS, BOOT_ID_FIELDS):
@@ -150,16 +161,24 @@ def receive_data():
         print("Malformed packet, skipping:", raw, e)
         return jsonify({"status": "ok"})
 
-    packet["last_seen"] = time.time()
+    # ts = when the gateway heard the boat: arrival minus time queued in the
+    # gateway (POST transit time not subtracted, LAN ~ms). arrival_ts is kept raw.
+    # For radio-to-alert latency use gps_utc instead, but only when gps_fix=1
+    # and fix_age_ms < 3000 (otherwise gps_utc is stale).
+    packet["arrival_ts"] = arrival_ts
+    packet["age_ms"] = age_ms
+    packet["ts"] = arrival_ts - (age_ms or 0) / 1000.0
+    packet["last_seen"] = packet["ts"]
     if not log_packet_if_new(packet):
         # Gateway re-sent a packet we already stored (its POST timed out after we
         # processed it). 200 so the gateway drops it from its queue.
         print("Duplicate packet, skipping:", raw)
         return jsonify({"status": "duplicate"})
 
-    last_seen_time = packet["last_seen"]
+    # max(): a drained, older queued packet must not move "last heard" backwards.
+    last_seen_time = max(last_seen_time or 0, packet["ts"])
     if trip_start_time is None and packet["speed_kmph"] > 1.0:
-        trip_start_time = last_seen_time
+        trip_start_time = packet["ts"]
 
     latest_data.update(packet)
     print("Updated:", latest_data)
@@ -210,7 +229,7 @@ def get_history():
             """
             SELECT ts, boat_id, gps_fix, lat, lng, speed_kmph, roll, pitch,
                    sea_condition, sos, rssi, seq, fix_age_ms, sos_id, gps_utc,
-                   rx_ms, queued, boot_id
+                   rx_ms, queued, boot_id, arrival_ts, age_ms
             FROM packets
             ORDER BY ts DESC
             LIMIT ?
@@ -220,7 +239,8 @@ def get_history():
 
     columns = ["ts", "boat_id", "gps_fix", "lat", "lng", "speed_kmph",
                "roll", "pitch", "sea_condition", "sos", "rssi",
-               "seq", "fix_age_ms", "sos_id", "gps_utc", "rx_ms", "queued", "boot_id"]
+               "seq", "fix_age_ms", "sos_id", "gps_utc", "rx_ms", "queued", "boot_id",
+               "arrival_ts", "age_ms"]
     history = [dict(zip(columns, row)) for row in rows]
     return jsonify(history)
 
@@ -295,18 +315,18 @@ def log_packet_if_new(data):
             INSERT INTO packets
                 (ts, boat_id, gps_fix, lat, lng, speed_kmph, roll, pitch,
                  sea_condition, sos, rssi, seq, fix_age_ms, sos_id, gps_utc,
-                 rx_ms, queued, boot_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 rx_ms, queued, boot_id, arrival_ts, age_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                data["last_seen"], data["boat_id"], int(data["gps_fix"]),
+                data["ts"], data["boat_id"], int(data["gps_fix"]),
                 data["lat"], data["lng"], data["speed_kmph"],
                 data["roll"], data["pitch"], data["sea_condition"],
                 int(data["sos"]), data["rssi"],
                 data["seq"], data["fix_age_ms"], data["sos_id"], data["gps_utc"],
                 data["rx_ms"],
                 None if data["queued"] is None else int(bool(data["queued"])),
-                data["boot_id"]
+                data["boot_id"], data["arrival_ts"], data["age_ms"]
             )
         )
         db_conn.commit()
@@ -325,8 +345,8 @@ def log_sos_event_if_new(data):
         db_conn.execute(
             "INSERT INTO sos_events (ts, boat_id, lat, lng, sos_id, received_ts, stored_ts) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (data["last_seen"], data["boat_id"], data["lat"], data["lng"], data["sos_id"],
-             data["last_seen"], time.time())
+            (data["ts"], data["boat_id"], data["lat"], data["lng"], data["sos_id"],
+             data["arrival_ts"], time.time())
         )
         db_conn.commit()
     print("SOS EVENT LOGGED:", data["boat_id"], data["sos_id"], data["lat"], data["lng"])
@@ -345,7 +365,7 @@ def notify_sos_webhook(data):
                 "boat_id": data["boat_id"],
                 "lat": data["lat"],
                 "lng": data["lng"],
-                "ts": data["last_seen"],
+                "ts": data["ts"],
             },
             timeout=5
         )
