@@ -15,7 +15,8 @@ compile-only or static review, plus the backend parser self-check
 - Backend: `python backend.py`. The ground truth for end-to-end delivery is the `packets` / `sos_events`
   tables in `boat_log.db` (`/history?limit=2000`, `/sos_log`).
 - Duplicates: a POST that times out after the backend has already processed it is re-sent by
-  the gateway. Deduplicate on `(boat_id, seq)` within one boot (seq restarts at 0 on reboot) before computing any rate.
+  the gateway. The backend drops these on `(boat_id, bootId, seq)` (status `duplicate`). For analysis from
+  Serial logs, deduplicate the same way: seq restarts at 0 on reboot, but bootId changes.
 - Regulatory: check TX power (17 dBm) and duty cycle against NTC rules for 433 MHz and the module before any outdoor test.
 
 ## Task acceptance checks (bench)

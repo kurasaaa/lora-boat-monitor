@@ -24,11 +24,11 @@ const int  LORA_SF       = 9;
 const long LORA_BW       = 125000;
 const int  LORA_TX_POWER = 17;            // dBm; check against NTC limits for the band/module
 const unsigned long SEND_INTERVAL = 2000; // boat periodic TX interval, ms
-const int  LORA_MAX_PAYLOAD = 96;         // bytes; longest packet the boat builds
+const int  LORA_MAX_PAYLOAD = 104;        // bytes; longest packet the boat builds (worst case 103)
 
 // Time on air, Semtech AN1200.13: CR 4/5, explicit header, CRC on, 8-symbol
 // preamble, LDRO exactly as LoRa.setLdoFlag() decides it.
-// SF9/125 kHz, 96 B -> 4.096 ms/symbol, 12.25 + 118 symbols ~= 533 ms.
+// SF9/125 kHz, 104 B -> 4.096 ms/symbol, 12.25 + 128 symbols ~= 574 ms.
 constexpr uint32_t loraAirtimeMs(int sf, long bw, int payloadLen) {
   uint32_t tsymUs = (uint32_t)((1ULL << sf) * 1000000ULL / bw);
   int de = 1000 / (bw / (1L << sf)) > 16 ? 1 : 0; // library's integer math (SF11/125k: 16 -> off)
@@ -76,7 +76,8 @@ unsigned long pinHighSince = 0;
 // For the back-to-back press bench test build with SOS_HOLD_MS = 2000 (see TEST_PLAN.md).
 const unsigned long SOS_HOLD_MS = 30000;
 const unsigned long SOS_REPEAT_MS = LORA_AIRTIME_MS * 2 > 1000 ? LORA_AIRTIME_MS * 2 : 1000;
-uint32_t sosBootTag = 0;   // esp_random() high half, so IDs differ across reboots
+uint32_t bootId = 0;       // esp_random() per boot; backend dedupes on (boat, bootId, seq)
+uint32_t sosBootTag = 0;   // bootId high half, so sosIds differ across reboots
 uint16_t sosCounter = 0;
 uint32_t sosId = 0;        // 0 = no active SOS
 unsigned long sosStart = 0;
@@ -99,7 +100,9 @@ const uint32_t GPS_FIX_MAX_AGE_MS = 3000;
 
 void setup() {
   Serial.begin(115200);
-  sosBootTag = esp_random() & 0xFFFF0000;
+  bootId = esp_random();
+  sosBootTag = bootId & 0xFFFF0000;
+  Serial.printf("bootId %lu\n", (unsigned long)bootId);
 
   pinMode(SOS_PIN, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(SOS_PIN), sosISR, FALLING);
@@ -275,11 +278,12 @@ void trySendPacket() {
   packet += String(pitch, 1) + ",";
   packet += seaCondition + ",";
   packet += sosId ? "1," : "0,";
-  // Fields 10-13 appended; fields 1-9 keep their order for old parsers.
+  // Fields 10-14 appended; fields 1-9 keep their order for old parsers.
   packet += String(seq++) + ",";
   packet += String(fixAgeMs) + ",";
   packet += String(sosId) + ",";
-  packet += String(gpsUtc);
+  packet += String(gpsUtc) + ",";
+  packet += String(bootId);
   if (packet.length() > LORA_MAX_PAYLOAD) Serial.println("WARNING: packet exceeds LORA_MAX_PAYLOAD, airtime budget invalid");
 
   LoRa.print(packet);

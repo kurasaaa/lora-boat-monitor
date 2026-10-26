@@ -46,9 +46,10 @@ last_sos_state = False  # edge detection for legacy 9-field packets (no sosId)
 SOS_EVENT_COLUMNS = ["id", "ts", "boat_id", "lat", "lng", "sos_id",
                      "received_ts", "stored_ts", "displayed_ts", "ack_ts"]
 
-# Boat payload: 9 legacy fields, or 13 with seq,fixAgeMs,sosId,gpsUtc appended.
+# Boat payload: 9 legacy fields; 13 appends seq,fixAgeMs,sosId,gpsUtc; 14 appends bootId.
 LEGACY_FIELDS = 9
 EXTENDED_FIELDS = 13
+BOOT_ID_FIELDS = 14
 
 
 def init_db():
@@ -84,6 +85,7 @@ def init_db():
                 ("packets", "seq", "INTEGER"), ("packets", "fix_age_ms", "INTEGER"),
                 ("packets", "sos_id", "INTEGER"), ("packets", "gps_utc", "INTEGER"),
                 ("packets", "rx_ms", "INTEGER"), ("packets", "queued", "INTEGER"),
+                ("packets", "boot_id", "INTEGER"),
                 ("sos_events", "sos_id", "INTEGER"),
                 ("sos_events", "received_ts", "REAL"), ("sos_events", "stored_ts", "REAL"),
                 ("sos_events", "displayed_ts", "REAL"), ("sos_events", "ack_ts", "REAL")]:
@@ -96,6 +98,7 @@ def init_db():
                 # active; mark them acknowledged at migration time.
                 db_conn.execute("UPDATE sos_events SET ack_ts = ? WHERE ack_ts IS NULL",
                                 (time.time(),))
+        db_conn.execute("CREATE INDEX IF NOT EXISTS packets_dedupe ON packets (boat_id, boot_id, seq)")
         db_conn.commit()
 
 
@@ -117,53 +120,56 @@ def receive_data():
     queued = payload.get("queued")
 
     parts = raw.split(",")
-    if len(parts) in (LEGACY_FIELDS, EXTENDED_FIELDS):
-        try:
-            extended = len(parts) == EXTENDED_FIELDS
-            ext = {
-                "seq": int(parts[9]) if extended else None,
-                "fix_age_ms": int(parts[10]) if extended else None,  # -1 = never had a fix
-                "sos_id": int(parts[11]) if extended else None,      # 0 when sos == 0
-                "gps_utc": int(parts[12]) if extended else None,     # HHMMSScc, 0 = no GPS time
-            }
-
-            last_seen_time = time.time()
-
-            if trip_start_time is None and float(parts[4]) > 1.0:
-                trip_start_time = time.time()
-
-            latest_data.update({
-                "boat_id": parts[0],
-                "gps_fix": parts[1] == "1",
-                "lat": float(parts[2]),
-                "lng": float(parts[3]),
-                "speed_kmph": float(parts[4]),
-                "roll": float(parts[5]),
-                "pitch": float(parts[6]),
-                "sea_condition": parts[7],
-                "sos": parts[8] == "1",
-                "rssi": rssi,
-                "last_seen": last_seen_time,
-                "rx_ms": rx_ms,
-                "queued": queued,
-                **ext,
-            })
-            print("Updated:", latest_data)
-
-            log_packet(latest_data)
-
-            # One event per SOS: by sosId when the boat sends one (the boat
-            # repeats sos=1 for its window with the same ID), else on the
-            # legacy false -> true edge.
-            if latest_data["sos"] and (extended or not last_sos_state):
-                if log_sos_event_if_new(latest_data):
-                    notify_sos_webhook(latest_data)
-            last_sos_state = latest_data["sos"]
-
-        except ValueError as e:
-            print("Malformed packet, skipping:", raw, e)
-    else:
+    if len(parts) not in (LEGACY_FIELDS, EXTENDED_FIELDS, BOOT_ID_FIELDS):
         print("Unexpected field count, skipping:", raw)
+        return jsonify({"status": "ok"})
+
+    # Parse everything before touching any state, so a malformed packet changes nothing.
+    try:
+        extended = len(parts) >= EXTENDED_FIELDS
+        packet = {
+            "boat_id": parts[0],
+            "gps_fix": parts[1] == "1",
+            "lat": float(parts[2]),
+            "lng": float(parts[3]),
+            "speed_kmph": float(parts[4]),
+            "roll": float(parts[5]),
+            "pitch": float(parts[6]),
+            "sea_condition": parts[7],
+            "sos": parts[8] == "1",
+            "rssi": rssi,
+            "rx_ms": rx_ms,
+            "queued": queued,
+            "seq": int(parts[9]) if extended else None,
+            "fix_age_ms": int(parts[10]) if extended else None,  # -1 = never had a fix
+            "sos_id": int(parts[11]) if extended else None,      # 0 when sos == 0
+            "gps_utc": int(parts[12]) if extended else None,     # HHMMSScc, 0 = no GPS time
+            "boot_id": int(parts[13]) if len(parts) >= BOOT_ID_FIELDS else None,
+        }
+    except ValueError as e:
+        print("Malformed packet, skipping:", raw, e)
+        return jsonify({"status": "ok"})
+
+    packet["last_seen"] = time.time()
+    if not log_packet_if_new(packet):
+        # Gateway re-sent a packet we already stored (its POST timed out after we
+        # processed it). 200 so the gateway drops it from its queue.
+        print("Duplicate packet, skipping:", raw)
+        return jsonify({"status": "duplicate"})
+
+    last_seen_time = packet["last_seen"]
+    if trip_start_time is None and packet["speed_kmph"] > 1.0:
+        trip_start_time = last_seen_time
+
+    latest_data.update(packet)
+    print("Updated:", latest_data)
+
+    # One event per SOS: by sosId when the boat sends one (the boat repeats
+    # sos=1 for its window with the same ID), else on the legacy false -> true edge.
+    if packet["sos"] and (extended or not last_sos_state):
+        if log_sos_event_if_new(packet):
+            notify_sos_webhook(packet)
+    last_sos_state = packet["sos"]
 
     return jsonify({"status": "ok"})
 
@@ -204,7 +210,7 @@ def get_history():
             """
             SELECT ts, boat_id, gps_fix, lat, lng, speed_kmph, roll, pitch,
                    sea_condition, sos, rssi, seq, fix_age_ms, sos_id, gps_utc,
-                   rx_ms, queued
+                   rx_ms, queued, boot_id
             FROM packets
             ORDER BY ts DESC
             LIMIT ?
@@ -214,7 +220,7 @@ def get_history():
 
     columns = ["ts", "boat_id", "gps_fix", "lat", "lng", "speed_kmph",
                "roll", "pitch", "sea_condition", "sos", "rssi",
-               "seq", "fix_age_ms", "sos_id", "gps_utc", "rx_ms", "queued"]
+               "seq", "fix_age_ms", "sos_id", "gps_utc", "rx_ms", "queued", "boot_id"]
     history = [dict(zip(columns, row)) for row in rows]
     return jsonify(history)
 
@@ -275,15 +281,22 @@ def reset_trip():
     return jsonify({"status": "trip reset"})
 
 
-def log_packet(data):
+def log_packet_if_new(data):
+    """Store the packet; False if (boat_id, boot_id, seq) is already stored.
+    Packets without bootId (older firmware) are never deduped: seq restarts at
+    0 on every reboot, so seq alone would drop real packets."""
     with db_lock:
+        if data["boot_id"] is not None and data["seq"] is not None and db_conn.execute(
+                "SELECT 1 FROM packets WHERE boat_id = ? AND boot_id = ? AND seq = ?",
+                (data["boat_id"], data["boot_id"], data["seq"])).fetchone():
+            return False
         db_conn.execute(
             """
             INSERT INTO packets
                 (ts, boat_id, gps_fix, lat, lng, speed_kmph, roll, pitch,
                  sea_condition, sos, rssi, seq, fix_age_ms, sos_id, gps_utc,
-                 rx_ms, queued)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 rx_ms, queued, boot_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 data["last_seen"], data["boat_id"], int(data["gps_fix"]),
@@ -292,10 +305,12 @@ def log_packet(data):
                 int(data["sos"]), data["rssi"],
                 data["seq"], data["fix_age_ms"], data["sos_id"], data["gps_utc"],
                 data["rx_ms"],
-                None if data["queued"] is None else int(bool(data["queued"]))
+                None if data["queued"] is None else int(bool(data["queued"])),
+                data["boot_id"]
             )
         )
         db_conn.commit()
+    return True
 
 
 def log_sos_event_if_new(data):
