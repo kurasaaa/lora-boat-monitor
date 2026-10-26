@@ -202,7 +202,7 @@ if __name__ == "__main__":
         try:
             t()
             print(f"PASS {t.__name__}")
-        except AssertionError as e:
+        except Exception as e:  # a crash is a failure too, not an aborted run
             failed += 1
             print(f"FAIL {t.__name__}: {e!r}")
     print(f"{len(tests) - failed}/{len(tests)} passed")

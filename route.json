@@ -1,0 +1,6 @@
+{
+  "_comment": "Route corridor alert (P2.5). Disabled while 'points' is empty. Fill in the REAL ferry route as [lat, lng] pairs in travel order (>= 2). corridor_width_m is the FULL corridor width: a position is off-route when it is more than corridor_width_m / 2 from the nearest route segment. off_route_count (PLACEHOLDER - justify in study) is how many consecutive valid positions (gpsFix=1, fixAgeMs<3000) it takes to raise off_route / on_route. Restart the backend after editing.",
+  "points": [],
+  "corridor_width_m": null,
+  "off_route_count": 5
+}

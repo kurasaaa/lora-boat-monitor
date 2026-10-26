@@ -8,6 +8,8 @@ import threading
 import os
 import requests
 
+import route
+
 app = Flask(__name__)
 latest_data = {}
 
@@ -132,7 +134,72 @@ def init_db():
                 db_conn.execute("UPDATE sos_events SET ack_ts = ? WHERE ack_ts IS NULL",
                                 (time.time(),))
         db_conn.execute("CREATE INDEX IF NOT EXISTS packets_dedupe ON packets (boat_id, boot_id, seq)")
+        db_conn.execute("""
+            CREATE TABLE IF NOT EXISTS route_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                boat_id TEXT,
+                event TEXT,
+                lat REAL,
+                lng REAL,
+                distance_m REAL
+            )
+        """)
         db_conn.commit()
+    init_route()
+
+
+# ---- Route corridor (P2.5) ----
+# Route comes from a config file supplied by the user (route.json, or the
+# ROUTE_CONFIG env var); with no route configured the feature is disabled.
+ROUTE_CONFIG_PATH = os.environ.get(
+    "ROUTE_CONFIG", os.path.join(os.path.dirname(os.path.abspath(__file__)), "route.json"))
+ROUTE_EVENT_COLUMNS = ["id", "ts", "boat_id", "event", "lat", "lng", "distance_m"]
+route_monitor = None
+
+
+def init_route(path=None):
+    """(Re)load the route; seed each boat's on/off state from its last stored
+    event so a backend restart does not re-raise an event already logged."""
+    global route_monitor
+    cfg, reason = route.load_route_config(path or ROUTE_CONFIG_PATH)
+    if cfg is None:
+        route_monitor = None
+        print("Route corridor alert disabled:", reason)
+        return
+    with db_lock:
+        rows = db_conn.execute(
+            "SELECT boat_id, event FROM route_events WHERE id IN "
+            "(SELECT MAX(id) FROM route_events GROUP BY boat_id)").fetchall()
+    route_monitor = route.RouteMonitor(cfg, {b: ev == "off_route" for b, ev in rows})
+    print(f"Route corridor alert enabled: {len(cfg['points'])} points, "
+          f"width {cfg['corridor_width_m']} m, count {cfg['off_route_count']}")
+
+
+def check_route(packet):
+    if route_monitor is None:
+        return
+    result = route_monitor.update(packet["boat_id"], packet["lat"], packet["lng"],
+                                  packet["gps_fix"], packet["fix_age_ms"])
+    if result is None:
+        return
+    event, dist = result
+    with db_lock:
+        db_conn.execute(
+            "INSERT INTO route_events (ts, boat_id, event, lat, lng, distance_m) VALUES (?, ?, ?, ?, ?, ?)",
+            (packet["ts"], packet["boat_id"], event, packet["lat"], packet["lng"], dist))
+        db_conn.commit()
+    print(f"ROUTE EVENT: {packet['boat_id']} {event} ({dist:.0f} m from route)")
+
+
+@app.route("/route_events", methods=["GET"])
+def get_route_events():
+    """Off-route / back-on-route events, most recent first, for the dashboard."""
+    with db_lock:
+        rows = db_conn.execute(
+            f"SELECT {', '.join(ROUTE_EVENT_COLUMNS)} FROM route_events ORDER BY ts DESC LIMIT 500"
+        ).fetchall()
+    return jsonify([dict(zip(ROUTE_EVENT_COLUMNS, row)) for row in rows])
 
 
 @app.route("/")
@@ -209,6 +276,7 @@ def receive_data():
         trip_start_time = packet["ts"]
 
     latest_data.update(packet)
+    check_route(packet)
     print("Updated:", latest_data)
 
     # One event per SOS: by sosId when the boat sends one (the boat repeats
@@ -232,6 +300,8 @@ def get_latest():
     response["sos"] = bool(active)
     response["active_sos"] = active[0] if active else None
     response["active_sos_count"] = len(active)
+    response["route"] = (None if route_monitor is None or "boat_id" not in latest_data
+                         else route_monitor.status(latest_data["boat_id"]))
 
     if latest_data.get("gps_fix"):
         response["weather"] = get_weather_cached(latest_data["lat"], latest_data["lng"])
