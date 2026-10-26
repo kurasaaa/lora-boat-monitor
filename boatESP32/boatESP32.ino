@@ -60,9 +60,26 @@ float gyroOffsetX = 0, gyroOffsetY = 0, gyroOffsetZ = 0;
 volatile bool sosFlagRaw = false;      // set true by ISR on falling edge
 volatile unsigned long sosIsrTime = 0; // millis() at time of ISR fire
 
-bool debouncedSosState = HIGH;         // confirmed/stable logical state
-unsigned long lastSosDebounceTime = 0;
+bool debouncedSosState = HIGH;         // HIGH = armed (released), LOW = pressed
 const unsigned long SOS_DEBOUNCE_DELAY = 50;
+// Re-arm by level, not edge: a clean release produces no falling edge, so the
+// button is re-armed once the pin has read HIGH continuously this long.
+const unsigned long SOS_REARM_MS = 200;
+bool pinHighTiming = false;
+unsigned long pinHighSince = 0;
+
+// SOS event latch. Every packet in the window carries sos=1 and the same
+// sosId, repeated faster than normal. Presses during the window join the
+// active event (no new ID, no flood). After the window sos=0 and sosId=0, so
+// sosId != 0 exactly when sos == 1. There is no cancel on the boat: clearing
+// an SOS is an operator action on the backend/dashboard.
+// For the back-to-back press bench test build with SOS_HOLD_MS = 2000 (see TEST_PLAN.md).
+const unsigned long SOS_HOLD_MS = 30000;
+const unsigned long SOS_REPEAT_MS = LORA_AIRTIME_MS * 2 > 1000 ? LORA_AIRTIME_MS * 2 : 1000;
+uint32_t sosBootTag = 0;   // esp_random() high half, so IDs differ across reboots
+uint16_t sosCounter = 0;
+uint32_t sosId = 0;        // 0 = no active SOS
+unsigned long sosStart = 0;
 
 void IRAM_ATTR sosISR() {
   sosFlagRaw = true;
@@ -73,13 +90,13 @@ unsigned long lastSend = 0;
 
 // Pending-send: a packet is only written when the radio is not mid-TX
 // (beginPacket() returns 0 while transmitting). It is built at send time so
-// it carries current data, and an SOS request just sets pendingSos on the
+// it carries current data, and a new SOS just sets the pending flag on the
 // same slot, so it goes out on the very next free radio slot.
 bool sendPending = false;
-bool pendingSos = false;
 
 void setup() {
   Serial.begin(115200);
+  sosBootTag = esp_random() & 0xFFFF0000;
 
   pinMode(SOS_PIN, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(SOS_PIN), sosISR, FALLING);
@@ -125,7 +142,12 @@ void loop() {
 
   checkSosButton();
 
-  if (millis() - lastSend >= SEND_INTERVAL) {
+  if (sosId && millis() - sosStart >= SOS_HOLD_MS) {
+    Serial.printf("SOS window ended: sosId 0x%08lX\n", (unsigned long)sosId);
+    sosId = 0;
+  }
+
+  if (millis() - lastSend >= (sosId ? SOS_REPEAT_MS : SEND_INTERVAL)) {
     lastSend = millis();
     sendPending = true;
   }
@@ -134,6 +156,18 @@ void loop() {
 }
 
 void checkSosButton() {
+  if (debouncedSosState == LOW) {
+    if (digitalRead(SOS_PIN) == LOW) {
+      pinHighTiming = false;
+    } else if (!pinHighTiming) {
+      pinHighTiming = true;
+      pinHighSince = millis();
+    } else if (millis() - pinHighSince >= SOS_REARM_MS) {
+      debouncedSosState = HIGH;
+      pinHighTiming = false;
+    }
+  }
+
   // Pull the ISR-set flag/time atomically (disable interrupts briefly so
   // we don't read sosIsrTime while the ISR is mid-write to it).
   noInterrupts();
@@ -153,13 +187,20 @@ void checkSosButton() {
   sosFlagRaw = false; // clear so we don't reprocess this same edge
   interrupts();
 
-  if (reading == LOW && debouncedSosState == HIGH) {
-    debouncedSosState = LOW;
-    pendingSos = true;  // send on the next free radio slot
-    sendPending = true;
-  } else if (reading == HIGH) {
-    debouncedSosState = HIGH; // button released, arm for next press
+  // Edges while disarmed are release bounce or a held button: ignore.
+  if (reading != LOW || debouncedSosState != HIGH) return;
+  debouncedSosState = LOW;
+
+  if (sosId) {
+    Serial.printf("SOS press joined active event 0x%08lX\n", (unsigned long)sosId);
+    return;
   }
+  sosId = sosBootTag | ++sosCounter;
+  if (sosId == sosBootTag) sosId = sosBootTag | ++sosCounter; // skip low half 0 on wrap
+  sosStart = millis();
+  lastSend = sosStart;  // repeat cadence counts from this press
+  sendPending = true;   // send on the next free radio slot
+  Serial.printf("SOS PRESS: new sosId 0x%08lX\n", (unsigned long)sosId);
 }
 
 void calibrateMPU() {
@@ -223,12 +264,11 @@ void trySendPacket() {
   packet += String(roll, 1) + ",";
   packet += String(pitch, 1) + ",";
   packet += seaCondition + ",";
-  packet += pendingSos ? "1" : "0";
+  packet += sosId ? "1" : "0";
 
   LoRa.print(packet);
   LoRa.endPacket(true);
   sendPending = false;
-  pendingSos = false;
 
   Serial.println("Sent: " + packet);
 }
