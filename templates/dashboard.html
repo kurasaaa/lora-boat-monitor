@@ -210,6 +210,7 @@
     <p id="emBoat">MB BNHS</p>
     <div class="coords-highlight" id="emCoords">LAT -- · LON --</div>
     <p class="em-time" id="emTime"></p>
+    <p class="em-time mono" id="emStates"></p>
     <button id="ackBtn">Acknowledge</button>
   </div>
 </div>
@@ -221,9 +222,12 @@
     connected:false, demoMode:false, boat_id:'--', gps_fix:false,
     lat:null, lng:null, speed_kmph:0, roll:0, pitch:0,
     sea_condition:'--', sos:false, rssi:null, trail:[],
-    overdue_status:'no_data', weather:null
+    overdue_status:'no_data', weather:null,
+    active_sos:null, active_sos_count:0
   };
-  let overlayShown = false, ackShown = false, failCount = 0;
+  // sos_events.id of the alert on screen. The overlay follows the backend latch
+  // (active_sos) and only goes away after an operator ack, never on the boat's sos=0.
+  let shownSosId = null, failCount = 0;
 
   function fmt(n,d){ return (n===null || n===undefined || isNaN(n)) ? '--' : Number(n).toFixed(d); }
   function pad(n){ return n.toString().padStart(2,'0'); }
@@ -381,49 +385,79 @@
     }catch(e){}
   }
 
-  function showEmergencyOverlay(reason){
-    const latTxt = state.gps_fix ? fmt(state.lat,6) : 'NO FIX';
-    const lonTxt = state.gps_fix ? fmt(state.lng,6) : 'NO FIX';
-    document.getElementById('emBoat').textContent = `${document.getElementById('boatName').textContent.split('—')[0].trim()} · Boat ${state.boat_id}`;
+  function fmtTs(t){ return t ? new Date(t*1000).toLocaleTimeString() : '—'; }
+
+  function showEmergencyOverlay(ev){
+    // The boat sends 0,0 when it has no fix.
+    const noFix = !ev.lat && !ev.lng;
+    const latTxt = noFix ? 'NO FIX' : fmt(ev.lat,6);
+    const lonTxt = noFix ? 'NO FIX' : fmt(ev.lng,6);
+    document.getElementById('emBoat').textContent = `${document.getElementById('boatName').textContent.split('—')[0].trim()} · Boat ${ev.boat_id}`;
     document.getElementById('emCoords').textContent = `LAT ${latTxt} · LON ${lonTxt}`;
-    document.getElementById('emTime').textContent = 'Triggered at ' + nowClock();
     document.getElementById('emergencyOverlay').classList.remove('hidden');
+    document.getElementById('ackBanner').classList.remove('show');
     document.getElementById('cardLat').classList.add('alert');
     document.getElementById('cardLon').classList.add('alert');
-    addLog(`🚨 <b>SOS ACTIVATED</b> (${reason}) — last position ${latTxt}, ${lonTxt}`, 'danger');
+    addLog(`🚨 <b>SOS ACTIVATED</b> (event ${ev.id}, sosId ${ev.sos_id ?? 'legacy'}) — position ${latTxt}, ${lonTxt}`, 'danger');
     beep();
-    overlayShown = true; ackShown = false;
+  }
+
+  function hideEmergencyOverlay(){
+    document.getElementById('emergencyOverlay').classList.add('hidden');
+    document.getElementById('cardLat').classList.remove('alert');
+    document.getElementById('cardLon').classList.remove('alert');
+  }
+
+  function renderSosStates(ev){
+    const more = state.active_sos_count > 1 ? ` (+${state.active_sos_count - 1} more active)` : '';
+    document.getElementById('emTime').textContent = 'Triggered at ' + fmtTs(ev.ts) + more;
+    document.getElementById('emStates').textContent =
+      `Received ${fmtTs(ev.received_ts)} → Stored ${fmtTs(ev.stored_ts)} → ` +
+      `Displayed ${fmtTs(ev.displayed_ts)} → Acknowledged ${fmtTs(ev.ack_ts)}`;
+  }
+
+  function postSos(path, id){
+    return fetch(path, { method:'POST', headers:{'Content-Type':'application/json'},
+                         body: JSON.stringify({ id }) })
+      .then(res => { if(!res.ok) throw new Error('HTTP ' + res.status); return res.json(); });
   }
 
   function handleSosState(){
-    if(state.sos && !overlayShown && !ackShown){
-      showEmergencyOverlay('hardware button');
-    }
-    if(!state.sos){
-      if(overlayShown || ackShown){
-        document.getElementById('emergencyOverlay').classList.add('hidden');
-        document.getElementById('ackBanner').classList.remove('show');
-        document.getElementById('cardLat').classList.remove('alert');
-        document.getElementById('cardLon').classList.remove('alert');
-        overlayShown = false; ackShown = false;
-        addLog('SOS cleared by device — situation resolved', 'good');
+    const ev = state.active_sos;
+    if(ev){
+      if(shownSosId !== ev.id){
+        shownSosId = ev.id;
+        showEmergencyOverlay(ev);
       }
+      // Idempotent on the backend; retried every poll until it is stored.
+      if(!ev.displayed_ts) postSos('/sos/displayed', ev.id).catch(()=>{});
+      renderSosStates(ev);
+    } else if(shownSosId !== null){
+      // Latch cleared by an operator ack (possibly from another dashboard).
+      hideEmergencyOverlay();
+      shownSosId = null;
+      addLog('SOS acknowledged by operator', 'warn');
     }
   }
 
   document.getElementById('ackBtn').addEventListener('click', function(){
-    document.getElementById('emergencyOverlay').classList.add('hidden');
-    document.getElementById('ackBanner').classList.add('show');
-    overlayShown = false; ackShown = true;
-    addLog('SOS acknowledged by crew — coordinating response', 'warn');
+    if(shownSosId === null) return;
+    const id = shownSosId;
+    postSos('/sos/ack', id).then(ev => {
+      hideEmergencyOverlay();
+      shownSosId = null;
+      document.querySelector('#ackBanner span').textContent =
+        `⚠ SOS event ${ev.id} acknowledged at ${fmtTs(ev.ack_ts)} — awaiting rescue coordination.`;
+      document.getElementById('ackBanner').classList.add('show');
+      addLog(`SOS event ${ev.id} acknowledged by operator — coordinating response`, 'warn');
+    }).catch(err => {
+      // Keep the alert up: an SOS that could not be acked is still active.
+      addLog(`Acknowledge FAILED (${err.message}) — SOS still active`, 'danger');
+    });
   });
 
   document.getElementById('clearBanner').addEventListener('click', function(){
     document.getElementById('ackBanner').classList.remove('show');
-    document.getElementById('cardLat').classList.remove('alert');
-    document.getElementById('cardLon').classList.remove('alert');
-    ackShown = false;
-    addLog('SOS cleared on dashboard — situation resolved', 'good');
   });
 
   let backendUrl = '/latest';
@@ -463,7 +497,9 @@
       state.roll = data.roll ?? 0;
       state.pitch = data.pitch ?? 0;
       state.sea_condition = data.sea_condition ?? '--';
-      state.sos = !!data.sos;
+      state.sos = !!data.sos;  // backend latch, not the latest packet
+      state.active_sos = data.active_sos ?? null;
+      state.active_sos_count = data.active_sos_count ?? 0;
       state.rssi = (data.rssi === undefined) ? null : data.rssi;
       state.overdue_status = data.overdue_status ?? 'no_data';
       state.weather = data.weather ?? null;

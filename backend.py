@@ -1,4 +1,4 @@
-from flask import Flask, request, jsonify, render_template
+from flask import Flask, request, jsonify, render_template, abort
 from zeroconf import Zeroconf, ServiceInfo
 import socket
 import time
@@ -32,13 +32,19 @@ db_lock = threading.Lock()
 db_conn = sqlite3.connect(DB_PATH, check_same_thread=False)
 
 # ---- SOS alerting ----
-# Optional webhook fired once when SOS transitions from inactive to active
-# (not on every packet while held). Point it at anything that takes a POST
-# with a JSON body — Slack/Discord incoming webhook, ntfy.sh, a Twilio
-# relay, etc. Leave the env var unset to disable; this is a no-op by default.
+# Optional webhook fired once per new SOS event (not on every repeat packet).
+# Target is whatever SOS_WEBHOOK_URL points at (Slack/Discord webhook, ntfy.sh,
+# a Twilio relay...); no URL is configured in this repo. It only fires when
+# SOS_WEBHOOK_ENABLED=1 is also set, so test runs never page anyone by default.
 SOS_WEBHOOK_URL = os.environ.get("SOS_WEBHOOK_URL")
-last_sos_state = False
-last_sos_id = None
+SOS_WEBHOOK_ENABLED = os.environ.get("SOS_WEBHOOK_ENABLED") == "1"
+last_sos_state = False  # edge detection for legacy 9-field packets (no sosId)
+
+# SOS latch: an sos_events row with ack_ts NULL is an active SOS. It is created
+# on a NEW sosId and cleared only by an operator via POST /sos/ack, never by the
+# boat's sos=0 (the boat stops repeating after its 30 s window).
+SOS_EVENT_COLUMNS = ["id", "ts", "boat_id", "lat", "lng", "sos_id",
+                     "received_ts", "stored_ts", "displayed_ts", "ack_ts"]
 
 # Boat payload: 9 legacy fields, or 13 with seq,fixAgeMs,sosId,gpsUtc appended.
 LEGACY_FIELDS = 9
@@ -72,16 +78,24 @@ def init_db():
                 lng REAL
             )
         """)
-        # Columns added with the 13-field payload; ALTER is a no-op error on
+        # Columns added after the original schema; ALTER is a no-op error on
         # databases that already have them.
-        for table, column in [("packets", "seq"), ("packets", "fix_age_ms"),
-                              ("packets", "sos_id"), ("packets", "gps_utc"),
-                              ("packets", "rx_ms"), ("packets", "queued"),
-                              ("sos_events", "sos_id")]:
+        for table, column, col_type in [
+                ("packets", "seq", "INTEGER"), ("packets", "fix_age_ms", "INTEGER"),
+                ("packets", "sos_id", "INTEGER"), ("packets", "gps_utc", "INTEGER"),
+                ("packets", "rx_ms", "INTEGER"), ("packets", "queued", "INTEGER"),
+                ("sos_events", "sos_id", "INTEGER"),
+                ("sos_events", "received_ts", "REAL"), ("sos_events", "stored_ts", "REAL"),
+                ("sos_events", "displayed_ts", "REAL"), ("sos_events", "ack_ts", "REAL")]:
             try:
-                db_conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} INTEGER")
+                db_conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
             except sqlite3.OperationalError:
-                pass
+                continue
+            if column == "ack_ts":
+                # Events logged before the latch existed were never meant to stay
+                # active; mark them acknowledged at migration time.
+                db_conn.execute("UPDATE sos_events SET ack_ts = ? WHERE ack_ts IS NULL",
+                                (time.time(),))
         db_conn.commit()
 
 
@@ -92,7 +106,7 @@ def dashboard():
 
 @app.route("/data", methods=["POST"])
 def receive_data():
-    global last_seen_time, trip_start_time, last_sos_state, last_sos_id
+    global last_seen_time, trip_start_time, last_sos_state
 
     payload = request.get_json(silent=True) or {}
     raw = payload.get("raw", "")
@@ -139,16 +153,11 @@ def receive_data():
             log_packet(latest_data)
 
             # One event per SOS: by sosId when the boat sends one (the boat
-            # repeats sos=1 for 30 s with the same ID), else on the false -> true edge.
-            if extended:
-                new_event = latest_data["sos"] and ext["sos_id"] != last_sos_id
-            else:
-                new_event = latest_data["sos"] and not last_sos_state
-            if new_event:
-                log_sos_event(latest_data)
-                notify_sos_webhook(latest_data)
-            if latest_data["sos"]:
-                last_sos_id = ext["sos_id"]
+            # repeats sos=1 for its window with the same ID), else on the
+            # legacy false -> true edge.
+            if latest_data["sos"] and (extended or not last_sos_state):
+                if log_sos_event_if_new(latest_data):
+                    notify_sos_webhook(latest_data)
             last_sos_state = latest_data["sos"]
 
         except ValueError as e:
@@ -163,6 +172,13 @@ def receive_data():
 def get_latest():
     response = dict(latest_data)
     response["overdue_status"] = compute_status()
+    # sos comes from the operator latch, not the newest packet; packet_sos is
+    # what the boat is currently sending.
+    active = active_sos_events()
+    response["packet_sos"] = latest_data.get("sos", False)
+    response["sos"] = bool(active)
+    response["active_sos"] = active[0] if active else None
+    response["active_sos_count"] = len(active)
 
     if latest_data.get("gps_fix"):
         response["weather"] = get_weather_cached(latest_data["lat"], latest_data["lng"])
@@ -205,17 +221,51 @@ def get_history():
 
 @app.route("/sos_log", methods=["GET"])
 def get_sos_log():
-    """Past SOS events, most recent first."""
+    """Past SOS events with their lifecycle timestamps, most recent first."""
     with db_lock:
         rows = db_conn.execute(
-            "SELECT ts, boat_id, lat, lng FROM sos_events ORDER BY ts DESC"
+            f"SELECT {', '.join(SOS_EVENT_COLUMNS)} FROM sos_events ORDER BY ts DESC"
         ).fetchall()
+    return jsonify([dict(zip(SOS_EVENT_COLUMNS, row)) for row in rows])
 
-    events = [
-        {"ts": ts, "boat_id": boat_id, "lat": lat, "lng": lng}
-        for ts, boat_id, lat, lng in rows
-    ]
-    return jsonify(events)
+
+def active_sos_events():
+    """Unacknowledged SOS events, newest first."""
+    with db_lock:
+        rows = db_conn.execute(
+            f"SELECT {', '.join(SOS_EVENT_COLUMNS)} FROM sos_events "
+            "WHERE ack_ts IS NULL ORDER BY id DESC"
+        ).fetchall()
+    return [dict(zip(SOS_EVENT_COLUMNS, row)) for row in rows]
+
+
+def mark_sos_event(column):
+    """Set displayed_ts / ack_ts once for the event id in the JSON body."""
+    event_id = (request.get_json(silent=True) or {}).get("id")
+    if not isinstance(event_id, int) or isinstance(event_id, bool):
+        abort(400, 'body must be {"id": <sos event id>}')
+    with db_lock:
+        if not db_conn.execute("SELECT 1 FROM sos_events WHERE id = ?", (event_id,)).fetchone():
+            abort(404, "no such SOS event")
+        db_conn.execute(f"UPDATE sos_events SET {column} = ? WHERE id = ? AND {column} IS NULL",
+                        (time.time(), event_id))
+        db_conn.commit()
+        row = db_conn.execute(
+            f"SELECT {', '.join(SOS_EVENT_COLUMNS)} FROM sos_events WHERE id = ?", (event_id,)
+        ).fetchone()
+    return jsonify(dict(zip(SOS_EVENT_COLUMNS, row)))
+
+
+@app.route("/sos/displayed", methods=["POST"])
+def sos_displayed():
+    """Dashboard reports it has shown the alert (first time only is kept)."""
+    return mark_sos_event("displayed_ts")
+
+
+@app.route("/sos/ack", methods=["POST"])
+def sos_ack():
+    """Operator acknowledgement: the ONLY way an active SOS is cleared."""
+    return mark_sos_event("ack_ts")
 
 
 @app.route("/reset_trip", methods=["POST"])
@@ -248,18 +298,28 @@ def log_packet(data):
         db_conn.commit()
 
 
-def log_sos_event(data):
+def log_sos_event_if_new(data):
+    """Store a new SOS event; False if this (boat_id, sos_id) is already stored.
+    Checked against the DB rather than an in-memory last_sos_id, so a backend
+    restart in the middle of the boat's repeat window does not log or notify twice."""
     with db_lock:
+        if data["sos_id"] is not None and db_conn.execute(
+                "SELECT 1 FROM sos_events WHERE boat_id = ? AND sos_id = ?",
+                (data["boat_id"], data["sos_id"])).fetchone():
+            return False
         db_conn.execute(
-            "INSERT INTO sos_events (ts, boat_id, lat, lng, sos_id) VALUES (?, ?, ?, ?, ?)",
-            (data["last_seen"], data["boat_id"], data["lat"], data["lng"], data["sos_id"])
+            "INSERT INTO sos_events (ts, boat_id, lat, lng, sos_id, received_ts, stored_ts) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (data["last_seen"], data["boat_id"], data["lat"], data["lng"], data["sos_id"],
+             data["last_seen"], time.time())
         )
         db_conn.commit()
-    print("SOS EVENT LOGGED:", data["boat_id"], data["lat"], data["lng"])
+    print("SOS EVENT LOGGED:", data["boat_id"], data["sos_id"], data["lat"], data["lng"])
+    return True
 
 
 def notify_sos_webhook(data):
-    if not SOS_WEBHOOK_URL:
+    if not (SOS_WEBHOOK_ENABLED and SOS_WEBHOOK_URL):
         return
     try:
         requests.post(
