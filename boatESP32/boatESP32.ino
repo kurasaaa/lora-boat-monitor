@@ -90,8 +90,11 @@ const unsigned long TILT_REARM_MS = 5000;    // PLACEHOLDER — justify in study
 
 // Water ingress (P2.4). Sensor not chosen yet: 0 = float switch (recommended),
 // 1 = two-wire conductive probe. Probe limits: digital read against the
-// ~45k internal pull-down, so high-resistance fresh water may not register,
-// and salt water corrodes the electrodes even with pulsed drive.
+// ~45k internal pull-down with Vih ~0.75 VDD, so it reads wet only below roughly
+// 15 kOhm across the electrodes (salt water yes, fresh water likely NOT), and
+// salt water corrodes the electrodes even with pulsed drive.
+// Float switch: a normally-CLOSED float (opens when lifted, WATER_FLOAT_WET_LEVEL
+// HIGH) is fail-safe: a broken wire reads wet. A normally-open one reads dry.
 #define WATER_SENSOR_PROBE 0
 const uint8_t WATER_PIN = 33;
 const uint8_t WATER_PROBE_DRIVE_PIN = 25;
@@ -315,6 +318,8 @@ const uint32_t GPS_FIX_MAX_AGE_MS = 3000;
 // Tilt state, degrees. acc* = accelerometer-only (kept for the bench comparison).
 float filtRoll = 0, filtPitch = 0, accRoll = 0, accPitch = 0;
 bool imuStarted = false;
+bool imuOk = false;              // MPU6050 found at boot
+uint32_t imuReadFailures = 0;    // getEvent() I2C failures since boot
 unsigned long lastImuMs = 0, lastImuUs = 0, lastImuLogMs = 0;
 
 float battV = -1.0f;        // -1 until the first reading
@@ -371,9 +376,12 @@ void setup() {
 
   // MPU6050
   Wire.begin(21, 22);
-  if (!mpu.begin()) {
-    Serial.println("MPU6050 not found. Check wiring.");
-    while (1);
+  // A dead IMU must not take the SOS button, water alarm and GPS down with it:
+  // run without tilt (alarm off, seaCondition reported as "imu_fail").
+  imuOk = mpu.begin();
+  if (!imuOk) {
+    Serial.println("WARNING: MPU6050 not found. Check wiring. Tilt and capsize alarm DISABLED.");
+    return;
   }
   mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
   mpu.setGyroRange(MPU6050_RANGE_500_DEG);
@@ -388,17 +396,29 @@ void loop() {
     gps.encode(gpsSerial.read());
   }
 
+  // Window expiry first, so a trigger in this same pass starts a new event
+  // instead of joining one that is about to end.
+  if (sosId && millis() - sosStart >= SOS_HOLD_MS) {
+    if (!tiltState.armed || waterState.water) {
+      // Still capsized/flooded: keep the same event going rather than going
+      // quiet (sos=0) while the condition persists. Same sosId, no flood.
+      sosStart = millis();
+      Serial.printf("SOS window extended: sosId 0x%08lX, %s still active\n", (unsigned long)sosId,
+                    !tiltState.armed ? "tilt" : "water");
+    } else {
+      Serial.printf("SOS window ended: sosId 0x%08lX\n", (unsigned long)sosId);
+      sosId = 0;
+      sosType = SOS_TYPE_NONE;
+    }
+  }
+
   checkSosButton();
-  updateImu();
-  checkTiltAlarm();
+  if (imuOk) {
+    updateImu();
+    checkTiltAlarm();
+  }
   checkWater();
   updateBattery();
-
-  if (sosId && millis() - sosStart >= SOS_HOLD_MS) {
-    Serial.printf("SOS window ended: sosId 0x%08lX\n", (unsigned long)sosId);
-    sosId = 0;
-    sosType = SOS_TYPE_NONE;
-  }
 
   if (millis() - lastSend >= (sosId ? SOS_REPEAT_MS : SEND_INTERVAL)) {
     lastSend = millis();
@@ -630,7 +650,10 @@ void updateImu() {
   lastImuMs = millis();
 
   sensors_event_t accel, gyroEvt, temp;
-  mpu.getEvent(&accel, &gyroEvt, &temp);
+  if (!mpu.getEvent(&accel, &gyroEvt, &temp)) {
+    imuReadFailures++;  // I2C error: keep the last good angles, don't feed garbage
+    return;
+  }
   unsigned long nowUs = micros();
 
   float ax = accel.acceleration.x - accelOffsetX;
@@ -679,7 +702,8 @@ void trySendPacket() {
   // Filtered tilt from updateImu(). seaCondition is a calm/rough TILT label,
   // not a sea-state (wave) measurement.
   float roll = filtRoll, pitch = filtPitch;
-  String seaCondition = (fabsf(roll) > SEA_ROUGH_DEG || fabsf(pitch) > SEA_ROUGH_DEG) ? "rough" : "calm";
+  String seaCondition = !imuOk ? "imu_fail"
+                      : (fabsf(roll) > SEA_ROUGH_DEG || fabsf(pitch) > SEA_ROUGH_DEG) ? "rough" : "calm";
 
   String packet = "B1,";
   packet += gpsFix ? "1," : "0,";

@@ -185,6 +185,28 @@ def test_sos_type():
     assert c.get("/latest").get_json()["active_sos"]["sos_type"] is None
 
 
+def test_review_fixes():
+    c = start_backend()
+    # Out-of-range ints are rejected as malformed (no 500, nothing stored).
+    for raw in (pkt(seq=2 ** 70, boot_id=1), pkt(seq=1, boot_id=-5),
+                pkt(seq=1, boot_id=1) + ",7.4,2", pkt(seq=1, boot_id=1) + ",7.4,0,1,7"):
+        r = c.post("/data", json={"raw": raw, "rssi": -80})
+        assert r.status_code == 200, (raw, r.status_code)
+    assert c.get("/history").get_json() == []
+    # Same sosId from two different boots = two real events.
+    post(c, pkt(sos=1, seq=1, sos_id=0x12340001, boot_id=0x1234AAAA))
+    post(c, pkt(sos=1, seq=1, sos_id=0x12340001, boot_id=0x1234BBBB))
+    assert len(sos_rows(c)) == 2
+    # A failing route check must not lose the SOS in the same packet.
+    original = backend.check_route
+    backend.check_route = lambda packet: 1 / 0
+    try:
+        assert post(c, pkt(sos=1, seq=2, sos_id=0x12340002, boot_id=0x1234BBBB))["status"] == "ok"
+    finally:
+        backend.check_route = original
+    assert len(sos_rows(c)) == 3
+
+
 def test_webhook_disabled_by_default():
     c = start_backend()
     webhook_calls.clear()

@@ -64,14 +64,26 @@ def finite_float(text):
 # Older firmware stops early; missing fields are None.
 LEGACY_FIELDS = 9
 EXTENDED_FIELDS = 13  # has seq/fixAgeMs/sosId/gpsUtc
+def bounded_int(low, high):
+    """int parser with a range check: unbounded ints from an unauthenticated
+    POST would otherwise overflow SQLite's 64-bit INTEGER and 500 the request."""
+    def parse(text):
+        value = int(text)
+        if not low <= value <= high:
+            raise ValueError(f"{value} outside {low}..{high}")
+        return value
+    return parse
+
+
+UINT32 = bounded_int(0, 0xFFFFFFFF)
 APPENDED_FIELDS = [
-    ("seq", int), ("fix_age_ms", int),   # fix_age_ms -1 = never had a fix
-    ("sos_id", int), ("gps_utc", int),   # sos_id 0 when sos == 0; gps_utc HHMMSScc, 0 = none
-    ("boot_id", int),                    # 14 fields
-    ("batt_v", finite_float),            # volts, -1 = not measured yet
-    ("batt_low", int),                   # 16 fields
-    ("sos_type", int),                   # 17 fields; see SOS_TYPES
-    ("water", int),                      # 18 fields; 1 = ingress confirmed
+    ("seq", UINT32), ("fix_age_ms", bounded_int(-1, 999999)),  # fix_age_ms -1 = never had a fix
+    ("sos_id", UINT32), ("gps_utc", UINT32),  # sos_id 0 when sos == 0; gps_utc HHMMSScc, 0 = none
+    ("boot_id", UINT32),                      # 14 fields
+    ("batt_v", finite_float),                 # volts, -1 = not measured yet
+    ("batt_low", bounded_int(0, 1)),          # 16 fields
+    ("sos_type", bounded_int(0, 255)),        # 17 fields; see SOS_TYPES
+    ("water", bounded_int(0, 1)),             # 18 fields; 1 = ingress confirmed
 ]
 VALID_FIELD_COUNTS = (LEGACY_FIELDS, 13, 14, 16, 17, 18)
 
@@ -122,6 +134,7 @@ def init_db():
                 ("packets", "batt_v", "REAL"), ("packets", "batt_low", "INTEGER"),
                 ("packets", "sos_type", "INTEGER"), ("packets", "water", "INTEGER"),
                 ("sos_events", "sos_id", "INTEGER"), ("sos_events", "sos_type", "INTEGER"),
+                ("sos_events", "boot_id", "INTEGER"),
                 ("sos_events", "received_ts", "REAL"), ("sos_events", "stored_ts", "REAL"),
                 ("sos_events", "displayed_ts", "REAL"), ("sos_events", "ack_ts", "REAL")]:
             try:
@@ -276,15 +289,22 @@ def receive_data():
         trip_start_time = packet["ts"]
 
     latest_data.update(packet)
-    check_route(packet)
     print("Updated:", latest_data)
 
     # One event per SOS: by sosId when the boat sends one (the boat repeats
     # sos=1 for its window with the same ID), else on the legacy false -> true edge.
+    # SOS handling comes before anything optional: the packet is already
+    # stored, so a later failure would make a gateway retry "duplicate" and
+    # the SOS would never be logged.
     if packet["sos"] and (extended or not last_sos_state):
         if log_sos_event_if_new(packet):
             notify_sos_webhook(packet)
     last_sos_state = packet["sos"]
+
+    try:
+        check_route(packet)
+    except Exception as e:  # route alerts are secondary; never fail the packet
+        print("Route check failed:", e)
 
     return jsonify({"status": "ok"})
 
@@ -406,19 +426,22 @@ def log_packet_if_new(data):
 
 
 def log_sos_event_if_new(data):
-    """Store a new SOS event; False if this (boat_id, sos_id) is already stored.
-    Checked against the DB rather than an in-memory last_sos_id, so a backend
-    restart in the middle of the boat's repeat window does not log or notify twice."""
+    """Store a new SOS event; False if this (boat_id, boot_id, sos_id) is already
+    stored. Checked against the DB rather than an in-memory last_sos_id, so a
+    backend restart in the middle of the boat's repeat window does not log or
+    notify twice. boot_id is part of the key because the sosId carries only 16
+    random bits per boot: two boots could reuse an ID, and a real new SOS must
+    not be swallowed. (boot_id IS NULL matches firmware without bootId.)"""
     with db_lock:
         if data["sos_id"] is not None and db_conn.execute(
-                "SELECT 1 FROM sos_events WHERE boat_id = ? AND sos_id = ?",
-                (data["boat_id"], data["sos_id"])).fetchone():
+                "SELECT 1 FROM sos_events WHERE boat_id = ? AND sos_id = ? AND boot_id IS ?",
+                (data["boat_id"], data["sos_id"], data["boot_id"])).fetchone():
             return False
         db_conn.execute(
-            "INSERT INTO sos_events (ts, boat_id, lat, lng, sos_id, sos_type, received_ts, stored_ts) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO sos_events (ts, boat_id, lat, lng, sos_id, sos_type, boot_id, received_ts, stored_ts) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (data["ts"], data["boat_id"], data["lat"], data["lng"], data["sos_id"],
-             data["sos_type"], data["arrival_ts"], time.time())
+             data["sos_type"], data["boot_id"], data["arrival_ts"], time.time())
         )
         db_conn.commit()
     print("SOS EVENT LOGGED:", data["boat_id"], data["sos_id"],
