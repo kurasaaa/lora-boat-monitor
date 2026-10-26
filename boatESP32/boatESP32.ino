@@ -73,7 +73,6 @@ unsigned long pinHighSince = 0;
 // active event (no new ID, no flood). After the window sos=0 and sosId=0, so
 // sosId != 0 exactly when sos == 1. There is no cancel on the boat: clearing
 // an SOS is an operator action on the backend/dashboard.
-// For the back-to-back press bench test build with SOS_HOLD_MS = 2000 (see TEST_PLAN.md).
 const unsigned long SOS_HOLD_MS = 30000;
 // Note: longer than SEND_INTERVAL, so during the latch the boat transmits
 // less often than in normal telemetry (lower duty cycle, see boot printout).
@@ -179,6 +178,9 @@ void checkSosButton() {
     } else if (millis() - pinHighSince >= SOS_REARM_MS) {
       debouncedSosState = HIGH;
       pinHighTiming = false;
+      // Test hook (TEST_PLAN M2a): released_ms is when the pin first read HIGH.
+      Serial.printf("SOS ARMED at %lu ms (released_ms %lu, +%lu ms)\n",
+                    millis(), pinHighSince, millis() - pinHighSince);
     }
   }
 

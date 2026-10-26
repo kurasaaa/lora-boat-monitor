@@ -25,7 +25,7 @@ compile-only or static review, plus the backend parser self-check
 |---|---|---|
 | 1 | Boot both devices; read the Serial header. Then flash a gateway build with `LORA_SF = 7` only (temporary local change, don't commit). | Both print SF9 / CRC on, and the gateway receives boat packets. The mismatched-SF gateway receives **zero** packets in 2 min. |
 | 1 | Try to build with `LORA_SF = 12` and `SEND_INTERVAL = 2000`. | Compile fails on the static_assert (already confirmed compile-only). |
-| 2 | See "SOS capture" below; back-to-back variant. | Every press is logged exactly once as either `SOS PRESS: new sosId` or `SOS press joined active event`. No press is unlogged. |
+| 2 | See "SOS capture" M2a–M2c below (production constants only). | Every press is logged exactly once as either `SOS PRESS: new sosId` or `SOS press joined active event`. No press is unlogged. |
 | 3 | Cover the GPS antenna with foil after a stable fix. | `gpsFix` goes to 0 within ≤ 3.5 s (3 s threshold + one packet interval at most) while `fixAgeMs` keeps climbing. Boat Serial shows no `seq` gaps. |
 | 4 | Stop the backend for 20 s while the boat transmits, then restart it. | Queued packets arrive at the backend in `seq` order with `queued=1` and no `seq` gaps. Any gap must equal the gateway `drop=` counter. |
 
@@ -47,18 +47,24 @@ compile-only or static review, plus the backend parser self-check
 
 ### M2 — SOS capture
 
+All SOS tests use the **production constants** (`SOS_HOLD_MS = 30000`, `SOS_REPEAT_MS = 3000`). There is no special test build.
+
 - **Start event:** physical press (boat Serial `SOS PRESS: new sosId 0x…`).
-- **End event:** a `sos_events` row with that `sos_id` in the backend DB.
+- **End event:** a `sos_events` row with that `sos_id` in the backend DB, still active (`ack_ts` NULL) until the operator acks it.
 - **Tool:** boat Serial + `/sos_log`.
+- **Controlled conditions:** fixed distance (bench, ~5 m), SF9, same button. Webhook disabled (`SOS_WEBHOOK_ENABLED` unset).
 - **Trials:**
-  - 30 normal trials, with ≥ 35 s between presses so each one starts a new event after the 30 s window.
-  - 10 back-to-back trials (release, wait 3 s, press) on a **test build with `SOS_HOLD_MS = 2000`**.
-    The spec asks for a new sosId per press 3 s apart, which contradicts the 30 s latch with the production value.
-  - 10 trials with the backend stopped for 10 s, starting just before the press, then restarted.
-- **Controlled conditions:** fixed distance (bench, ~5 m), SF9, same button.
-- **Pass/fail:** 30/30, 10/10 and 10/10 captured, with exactly one `sos_events` row per sosId.
-  Any miss is a fail; log the trial number.
-- **CSV `sos_capture.csv`:** `git_hash,trial,variant(normal|b2b|backend_paused),press_host_ts,sos_id_boat,sos_id_backend,captured(0/1),notes`
+
+| ID | Procedure | Trials | Pass criterion |
+|---|---|---|---|
+| M2-normal | Press; ack on the dashboard after the alert appears; wait ≥ 35 s before the next press. | 30 | 30/30 produce exactly one `sos_events` row per sosId. The alert stays up until acked, even after the boat's window ends. |
+| M2-paused | Stop the backend 0–2 s before the press, restart after 10 s. | 10 | 10/10 captured, one row per sosId, no duplicate event or webhook after restart. |
+| M2a re-arm | Press, hold ~1 s, release cleanly. | 20 | Boat Serial shows `SOS ARMED … (+N ms)` with N ≥ 200 after every release. 20/20. |
+| M2b in-window join | Press, release, wait 3–10 s (inside the 30 s window), press again. | 10 | The second press logs `SOS press joined active event 0x<same id>`. The backend still has exactly one row for that sosId. 10/10. |
+| M2c new event | Press, release, wait 35 s (window ended, `SOS window ended` logged), press again. | 10 | The second press logs `SOS PRESS: new sosId` with a different ID, and the backend has two rows. 10/10. |
+
+- **Pass/fail:** any miss in any row is a fail; log the trial number.
+- **CSV `sos_capture.csv`:** `git_hash,trial,variant(normal|paused|rearm|join|new),press_host_ts,release_host_ts,armed_plus_ms,sos_id_boat,sos_id_backend,backend_rows_for_id,captured(0/1),ack_host_ts,notes`
 
 ### M3 — SOS press-to-alert latency
 
