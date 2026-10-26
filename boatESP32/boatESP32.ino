@@ -16,7 +16,34 @@ HardwareSerial gpsSerial(2);
 #define LORA_SS   5
 #define LORA_RST  14
 #define LORA_DIO0 4
-#define LORA_FREQ 433E6  // change to 915E6 if using a 915MHz module
+
+// ===== Shared radio config: MUST be identical in boatESP32.ino and gatewayesp32.ino =====
+// A mismatch in frequency, SF or BW means the gateway receives nothing.
+#define LORA_FREQ 433E6                   // change to 915E6 if using a 915MHz module
+const int  LORA_SF       = 9;
+const long LORA_BW       = 125000;
+const int  LORA_TX_POWER = 17;            // dBm; check against NTC limits for the band/module
+const unsigned long SEND_INTERVAL = 2000; // boat periodic TX interval, ms
+const int  LORA_MAX_PAYLOAD = 96;         // bytes; longest packet the boat builds
+
+// Time on air, Semtech AN1200.13: CR 4/5, explicit header, CRC on, 8-symbol
+// preamble, LDRO when symbol > 16 ms (same rule as LoRa.setLdoFlag()).
+// SF9/125 kHz, 96 B -> 4.096 ms/symbol, 12.25 + 118 symbols ~= 533 ms.
+constexpr uint32_t loraAirtimeMs(int sf, long bw, int payloadLen) {
+  uint32_t tsymUs = (uint32_t)((1ULL << sf) * 1000000ULL / bw);
+  int de = tsymUs > 16000 ? 1 : 0;
+  int num = 8 * payloadLen - 4 * sf + 28 + 16;
+  int den = 4 * (sf - 2 * de);
+  int n = num > 0 ? (num + den - 1) / den : 0;
+  uint32_t quarterSymbols = 49 + (8 + n * 5) * 4; // (12.25 preamble + payload symbols) x4
+  return (uint32_t)(quarterSymbols * (uint64_t)tsymUs / 4 / 1000);
+}
+static_assert(loraAirtimeMs(9, 125000, 96) == 533, "airtime formula self-check");
+static_assert(loraAirtimeMs(12, 125000, 96) == 3940, "airtime formula self-check (LDRO)");
+const uint32_t LORA_AIRTIME_MS = loraAirtimeMs(LORA_SF, LORA_BW, LORA_MAX_PAYLOAD);
+static_assert(LORA_AIRTIME_MS * 2 < SEND_INTERVAL,
+              "airtime x2 safety factor must be below SEND_INTERVAL: lower SF or raise interval");
+// ===== end shared radio config =====
 
 // ---- MPU6050 setup ----
 Adafruit_MPU6050 mpu;
@@ -25,19 +52,14 @@ float accelOffsetX = 0, accelOffsetY = 0, accelOffsetZ = 0;
 float gyroOffsetX = 0, gyroOffsetY = 0, gyroOffsetZ = 0;
 
 // ---- SOS button ----
-// Moved to interrupt-driven detection. At SF12, LoRa.endPacket() can block
-// loop() for 1.5-2+ seconds of airtime, and with a short SEND_INTERVAL for
-// testing, loop() can end up spending almost all its time inside
-// sendPacket(). A polled digitalRead() in loop() can simply never run
-// during that window, so a press+release can be missed entirely. An
-// interrupt fires the instant the pin changes, independent of whatever
-// loop() is doing, so we can't miss the event anymore.
+// Interrupt-driven so a short press is caught even while loop() is busy
+// (GPS parsing, MPU read). TX does not block loop(): endPacket(true) is async
+// and returns as soon as the radio is put in TX mode.
 #define SOS_PIN 13
 
 volatile bool sosFlagRaw = false;      // set true by ISR on falling edge
 volatile unsigned long sosIsrTime = 0; // millis() at time of ISR fire
 
-bool sosActive = false;
 bool debouncedSosState = HIGH;         // confirmed/stable logical state
 unsigned long lastSosDebounceTime = 0;
 const unsigned long SOS_DEBOUNCE_DELAY = 50;
@@ -49,15 +71,15 @@ void IRAM_ATTR sosISR() {
 
 unsigned long lastSend = 0;
 
-
-const unsigned long SEND_INTERVAL = 1000;
+// Pending-send: a packet is only written when the radio is not mid-TX
+// (beginPacket() returns 0 while transmitting). It is built at send time so
+// it carries current data, and an SOS request just sets pendingSos on the
+// same slot, so it goes out on the very next free radio slot.
+bool sendPending = false;
+bool pendingSos = false;
 
 void setup() {
   Serial.begin(115200);
-
-  LoRa.setTxPower(20);           
-  LoRa.setSpreadingFactor(12);   
-  LoRa.setSignalBandwidth(125E3);
 
   pinMode(SOS_PIN, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(SOS_PIN), sosISR, FALLING);
@@ -73,8 +95,14 @@ void setup() {
     Serial.println("LoRa init failed. Check wiring.");
     while (1);
   }
+  // Must come after begin(): begin() resets the chip to SF7 and sets 17 dBm.
+  LoRa.setSpreadingFactor(LORA_SF);
+  LoRa.setSignalBandwidth(LORA_BW);
+  LoRa.setTxPower(LORA_TX_POWER);
+  LoRa.enableCrc();
 
-  Serial.println("LoRa init OK");
+  Serial.printf("LoRa init OK, max-payload airtime ~%lu ms\n", (unsigned long)LORA_AIRTIME_MS);
+  printRadioConfig();
 
   // MPU6050
   Wire.begin(21, 22);
@@ -99,8 +127,10 @@ void loop() {
 
   if (millis() - lastSend >= SEND_INTERVAL) {
     lastSend = millis();
-    sendPacket();
+    sendPending = true;
   }
+
+  if (sendPending) trySendPacket();
 }
 
 void checkSosButton() {
@@ -125,9 +155,8 @@ void checkSosButton() {
 
   if (reading == LOW && debouncedSosState == HIGH) {
     debouncedSosState = LOW;
-    sosActive = true;
-    sendPacket();       // fire immediately, once, on confirmed press
-    sosActive = false;  // reset so normal interval resumes
+    pendingSos = true;  // send on the next free radio slot
+    sendPending = true;
   } else if (reading == HIGH) {
     debouncedSosState = HIGH; // button released, arm for next press
   }
@@ -165,7 +194,10 @@ void calibrateMPU() {
   Serial.println("Calibration done.");
 }
 
-void sendPacket() {
+void trySendPacket() {
+  // Radio still transmitting the previous packet: stay pending, retry next loop.
+  if (!LoRa.beginPacket()) return;
+
   float lat = gps.location.isValid() ? gps.location.lat() : 0.0;
   float lng = gps.location.isValid() ? gps.location.lng() : 0.0;
   float speedKmph = gps.speed.isValid() ? gps.speed.kmph() : 0.0;
@@ -191,11 +223,34 @@ void sendPacket() {
   packet += String(roll, 1) + ",";
   packet += String(pitch, 1) + ",";
   packet += seaCondition + ",";
-  packet += sosActive ? "1" : "0";
+  packet += pendingSos ? "1" : "0";
 
-  LoRa.beginPacket();
   LoRa.print(packet);
   LoRa.endPacket(true);
+  sendPending = false;
+  pendingSos = false;
 
   Serial.println("Sent: " + packet);
+}
+
+// LoRa 0.8.0 keeps its register getters private, so read back over SPI
+// directly (same settings the library uses) to show what the chip really has.
+uint8_t loraReadReg(uint8_t addr) {
+  SPI.beginTransaction(SPISettings(8E6, MSBFIRST, SPI_MODE0));
+  digitalWrite(LORA_SS, LOW);
+  SPI.transfer(addr & 0x7f);
+  uint8_t v = SPI.transfer(0x00);
+  digitalWrite(LORA_SS, HIGH);
+  SPI.endTransaction();
+  return v;
+}
+
+void printRadioConfig() {
+  uint8_t mc1 = loraReadReg(0x1D), mc2 = loraReadReg(0x1E);
+  const long bwTable[] = {7800, 10400, 15600, 20800, 31250, 41700, 62500, 125000, 250000, 500000};
+  int bwIdx = mc1 >> 4;
+  Serial.printf("Radio read back: SF%d BW%ld Hz CRC %s (0x1D=0x%02X 0x1E=0x%02X)\n",
+                mc2 >> 4, bwIdx < 10 ? bwTable[bwIdx] : -1L, (mc2 & 0x04) ? "on" : "OFF",
+                mc1, mc2);
+  if ((mc2 >> 4) != LORA_SF) Serial.println("WARNING: SF read back does not match LORA_SF");
 }
