@@ -6,6 +6,19 @@
 #include <Adafruit_MPU6050.h>
 #include <Adafruit_Sensor.h>
 
+// ===== Pin table (ESP32 DevKit V1, 30-pin) =====
+// GPIO | Use                         | Notes
+// 26   | GPS RX (ESP32 <- GPS TX)    | UART2
+// 27   | GPS TX (ESP32 -> GPS RX)    | UART2
+// 5    | LoRa SS                     | VSPI CS
+// 18/19/23 | LoRa SCK/MISO/MOSI      | VSPI default bus
+// 14   | LoRa RST                    |
+// 4    | LoRa DIO0                   |
+// 21/22| MPU6050 SDA/SCL             | I2C
+// 13   | SOS button to GND           | INPUT_PULLUP, FALLING ISR
+// 34   | Battery divider midpoint    | ADC1_CH6, input-only, no internal pull
+// ===============================================
+
 // ---- GPS setup ----
 TinyGPSPlus gps;
 HardwareSerial gpsSerial(2);
@@ -24,11 +37,11 @@ const int  LORA_SF       = 9;
 const long LORA_BW       = 125000;
 const int  LORA_TX_POWER = 17;            // dBm; check against NTC limits for the band/module
 const unsigned long SEND_INTERVAL = 2000; // boat periodic TX interval, ms
-const int  LORA_MAX_PAYLOAD = 104;        // bytes; longest packet the boat builds (worst case 103)
+const int  LORA_MAX_PAYLOAD = 112;        // bytes; longest packet the boat builds (worst case 111)
 
 // Time on air, Semtech AN1200.13: CR 4/5, explicit header, CRC on, 8-symbol
 // preamble, LDRO exactly as LoRa.setLdoFlag() decides it.
-// SF9/125 kHz, 104 B -> 4.096 ms/symbol, 12.25 + 128 symbols ~= 574 ms.
+// SF9/125 kHz, 112 B -> 4.096 ms/symbol, 12.25 + 138 symbols ~= 615 ms.
 constexpr uint32_t loraAirtimeMs(int sf, long bw, int payloadLen) {
   uint32_t tsymUs = (uint32_t)((1ULL << sf) * 1000000ULL / bw);
   int de = 1000 / (bw / (1L << sf)) > 16 ? 1 : 0; // library's integer math (SF11/125k: 16 -> off)
@@ -44,6 +57,20 @@ const uint32_t LORA_AIRTIME_MS = loraAirtimeMs(LORA_SF, LORA_BW, LORA_MAX_PAYLOA
 static_assert(LORA_AIRTIME_MS * 2 < SEND_INTERVAL,
               "airtime x2 safety factor must be below SEND_INTERVAL: lower SF or raise interval");
 // ===== end shared radio config =====
+
+// ===== Phase 2 sensor/alarm config (boat only) =====
+// Every value marked PLACEHOLDER is a starting point, not a validated
+// threshold: justify it in the study from bench/field data before relying on it.
+
+// Battery (P2.1): 2S Li-ion/LiPo, 8.4 V max. Divider battery+ -> R1 -> GPIO34 -> R2 -> GND.
+// Nominal R1 = 220k, R2 = 100k: 8.4 V -> 2.625 V at the pin (below ~3.1 V ADC limit).
+const uint8_t BATT_PIN = 34;
+const float DIVIDER_RATIO = 3.2f;          // (R1 + R2) / R2 -- fill in from MEASURED resistor values
+const float BATT_LOW_V = 6.8f;             // PLACEHOLDER — justify in study (3.4 V/cell for 2S)
+const unsigned long BATT_SAMPLE_MS = 5000; // PLACEHOLDER — justify in study
+const int BATT_SAMPLES = 16;               // averaged per reading
+const int BATT_LOW_CONFIRM = 3;            // consecutive readings to set / clear battLow
+// ===== end Phase 2 config =====
 
 // ---- MPU6050 setup ----
 Adafruit_MPU6050 mpu;
@@ -100,6 +127,12 @@ uint32_t seq = 0;  // +1 per transmitted packet incl. SOS repeats; restarts at 0
 
 const uint32_t GPS_FIX_MAX_AGE_MS = 3000;
 
+float battV = -1.0f;        // -1 until the first reading
+bool battLow = false;
+int battLowStreak = 0, battOkStreak = 0;
+bool battMeasured = false;
+unsigned long lastBattMs = 0;
+
 void setup() {
   Serial.begin(115200);
   bootId = esp_random();
@@ -108,6 +141,8 @@ void setup() {
 
   pinMode(SOS_PIN, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(SOS_PIN), sosISR, FALLING);
+
+  analogSetPinAttenuation(BATT_PIN, ADC_11db);  // ~0-3.1 V range, eFuse-calibrated mV
 
   // GPS - bigger RX buffer so we don't drop/desync NMEA sentences while
   // calibrateMPU() blocks the loop for ~2.5s at boot
@@ -154,6 +189,7 @@ void loop() {
   }
 
   checkSosButton();
+  updateBattery();
 
   if (sosId && millis() - sosStart >= SOS_HOLD_MS) {
     Serial.printf("SOS window ended: sosId 0x%08lX\n", (unsigned long)sosId);
@@ -166,6 +202,35 @@ void loop() {
   }
 
   if (sendPending) trySendPacket();
+}
+
+void updateBattery() {
+  if (battMeasured && millis() - lastBattMs < BATT_SAMPLE_MS) return;
+  battMeasured = true;
+  lastBattMs = millis();
+
+  // 16 calibrated reads take well under 1 ms, so a burst does not stall loop().
+  uint32_t sumMv = 0;
+  for (int i = 0; i < BATT_SAMPLES; i++) sumMv += analogReadMilliVolts(BATT_PIN);
+  float pinMv = (float)sumMv / BATT_SAMPLES;
+  battV = pinMv * DIVIDER_RATIO / 1000.0f;
+  Serial.printf("BATT pinMv=%.0f battV=%.2f\n", pinMv, battV);  // bench: compare with multimeter
+
+  // battLow needs BATT_LOW_CONFIRM consecutive readings below BATT_LOW_V to
+  // set, and the same number at or above it to clear (no flicker at the edge).
+  if (battV < BATT_LOW_V) {
+    battOkStreak = 0;
+    if (++battLowStreak >= BATT_LOW_CONFIRM && !battLow) {
+      battLow = true;
+      Serial.printf("BATTERY LOW: %.2f V (< %.2f V)\n", battV, BATT_LOW_V);
+    }
+  } else {
+    battLowStreak = 0;
+    if (++battOkStreak >= BATT_LOW_CONFIRM && battLow) {
+      battLow = false;
+      Serial.printf("Battery OK again: %.2f V\n", battV);
+    }
+  }
 }
 
 void checkSosButton() {
@@ -288,12 +353,14 @@ void trySendPacket() {
   packet += String(pitch, 1) + ",";
   packet += seaCondition + ",";
   packet += sosId ? "1," : "0,";
-  // Fields 10-14 appended; fields 1-9 keep their order for old parsers.
+  // Fields 10-16 appended; fields 1-9 keep their order for old parsers.
   packet += String(seq++) + ",";
   packet += String(fixAgeMs) + ",";
   packet += String(sosId) + ",";
   packet += String(gpsUtc) + ",";
-  packet += String(bootId);
+  packet += String(bootId) + ",";
+  packet += String(battV, 2) + ",";
+  packet += battLow ? "1" : "0";
   if (packet.length() > LORA_MAX_PAYLOAD) Serial.println("WARNING: packet exceeds LORA_MAX_PAYLOAD, airtime budget invalid");
 
   LoRa.print(packet);

@@ -3,6 +3,7 @@ from zeroconf import Zeroconf, ServiceInfo
 import socket
 import time
 import sqlite3
+import math
 import threading
 import os
 import requests
@@ -46,10 +47,32 @@ last_sos_state = False  # edge detection for legacy 9-field packets (no sosId)
 SOS_EVENT_COLUMNS = ["id", "ts", "boat_id", "lat", "lng", "sos_id",
                      "received_ts", "stored_ts", "displayed_ts", "ack_ts"]
 
-# Boat payload: 9 legacy fields; 13 appends seq,fixAgeMs,sosId,gpsUtc; 14 appends bootId.
+
+def finite_float(text):
+    """float() that rejects nan/inf, which would poison stats and break JSON."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite number {text!r}")
+    return value
+
+
+# Boat payload: 9 legacy fields, then these fields appended in this order.
+# Older firmware stops early; missing fields are None.
 LEGACY_FIELDS = 9
-EXTENDED_FIELDS = 13
-BOOT_ID_FIELDS = 14
+EXTENDED_FIELDS = 13  # has seq/fixAgeMs/sosId/gpsUtc
+APPENDED_FIELDS = [
+    ("seq", int), ("fix_age_ms", int),   # fix_age_ms -1 = never had a fix
+    ("sos_id", int), ("gps_utc", int),   # sos_id 0 when sos == 0; gps_utc HHMMSScc, 0 = none
+    ("boot_id", int),                    # 14 fields
+    ("batt_v", finite_float),            # volts, -1 = not measured yet
+    ("batt_low", int),                   # 16 fields
+]
+VALID_FIELD_COUNTS = (LEGACY_FIELDS, 13, 14, 16)
+
+# packets table columns, in insert order (also returned by /history).
+PACKET_COLUMNS = ["ts", "boat_id", "gps_fix", "lat", "lng", "speed_kmph", "roll", "pitch",
+                  "sea_condition", "sos", "rssi"] + [name for name, _ in APPENDED_FIELDS] + \
+                 ["rx_ms", "queued", "arrival_ts", "age_ms"]
 
 # Sanity bound on the gateway's age_ms (/data is unauthenticated on the LAN).
 MAX_GATEWAY_AGE_MS = 24 * 3600 * 1000
@@ -90,6 +113,7 @@ def init_db():
                 ("packets", "rx_ms", "INTEGER"), ("packets", "queued", "INTEGER"),
                 ("packets", "boot_id", "INTEGER"),
                 ("packets", "arrival_ts", "REAL"), ("packets", "age_ms", "INTEGER"),
+                ("packets", "batt_v", "REAL"), ("packets", "batt_low", "INTEGER"),
                 ("sos_events", "sos_id", "INTEGER"),
                 ("sos_events", "received_ts", "REAL"), ("sos_events", "stored_ts", "REAL"),
                 ("sos_events", "displayed_ts", "REAL"), ("sos_events", "ack_ts", "REAL")]:
@@ -123,6 +147,8 @@ def receive_data():
     # waited in its RAM queue, and how long it spent there (age_ms, measured
     # at POST time). Absent from old gateways.
     rx_ms = payload.get("rx_ms")
+    if not (isinstance(rx_ms, int) and not isinstance(rx_ms, bool)):
+        rx_ms = None
     queued = payload.get("queued")
     age_ms = payload.get("age_ms")
     if age_ms is not None and not (isinstance(age_ms, int) and not isinstance(age_ms, bool)
@@ -131,7 +157,7 @@ def receive_data():
         age_ms = None
 
     parts = raw.split(",")
-    if len(parts) not in (LEGACY_FIELDS, EXTENDED_FIELDS, BOOT_ID_FIELDS):
+    if len(parts) not in VALID_FIELD_COUNTS:
         print("Unexpected field count, skipping:", raw)
         return jsonify({"status": "ok"})
 
@@ -141,22 +167,19 @@ def receive_data():
         packet = {
             "boat_id": parts[0],
             "gps_fix": parts[1] == "1",
-            "lat": float(parts[2]),
-            "lng": float(parts[3]),
-            "speed_kmph": float(parts[4]),
-            "roll": float(parts[5]),
-            "pitch": float(parts[6]),
+            "lat": finite_float(parts[2]),
+            "lng": finite_float(parts[3]),
+            "speed_kmph": finite_float(parts[4]),
+            "roll": finite_float(parts[5]),
+            "pitch": finite_float(parts[6]),
             "sea_condition": parts[7],
             "sos": parts[8] == "1",
             "rssi": rssi,
             "rx_ms": rx_ms,
             "queued": queued,
-            "seq": int(parts[9]) if extended else None,
-            "fix_age_ms": int(parts[10]) if extended else None,  # -1 = never had a fix
-            "sos_id": int(parts[11]) if extended else None,      # 0 when sos == 0
-            "gps_utc": int(parts[12]) if extended else None,     # HHMMSScc, 0 = no GPS time
-            "boot_id": int(parts[13]) if len(parts) >= BOOT_ID_FIELDS else None,
         }
+        for i, (name, parse) in enumerate(APPENDED_FIELDS, start=LEGACY_FIELDS):
+            packet[name] = parse(parts[i]) if i < len(parts) else None
     except ValueError as e:
         print("Malformed packet, skipping:", raw, e)
         return jsonify({"status": "ok"})
@@ -226,23 +249,10 @@ def get_history():
 
     with db_lock:
         rows = db_conn.execute(
-            """
-            SELECT ts, boat_id, gps_fix, lat, lng, speed_kmph, roll, pitch,
-                   sea_condition, sos, rssi, seq, fix_age_ms, sos_id, gps_utc,
-                   rx_ms, queued, boot_id, arrival_ts, age_ms
-            FROM packets
-            ORDER BY ts DESC
-            LIMIT ?
-            """,
+            f"SELECT {', '.join(PACKET_COLUMNS)} FROM packets ORDER BY ts DESC LIMIT ?",
             (limit,)
         ).fetchall()
-
-    columns = ["ts", "boat_id", "gps_fix", "lat", "lng", "speed_kmph",
-               "roll", "pitch", "sea_condition", "sos", "rssi",
-               "seq", "fix_age_ms", "sos_id", "gps_utc", "rx_ms", "queued", "boot_id",
-               "arrival_ts", "age_ms"]
-    history = [dict(zip(columns, row)) for row in rows]
-    return jsonify(history)
+    return jsonify([dict(zip(PACKET_COLUMNS, row)) for row in rows])
 
 
 @app.route("/sos_log", methods=["GET"])
@@ -310,24 +320,11 @@ def log_packet_if_new(data):
                 "SELECT 1 FROM packets WHERE boat_id = ? AND boot_id = ? AND seq = ?",
                 (data["boat_id"], data["boot_id"], data["seq"])).fetchone():
             return False
+        row = dict(data, queued=None if data["queued"] is None else int(bool(data["queued"])))
         db_conn.execute(
-            """
-            INSERT INTO packets
-                (ts, boat_id, gps_fix, lat, lng, speed_kmph, roll, pitch,
-                 sea_condition, sos, rssi, seq, fix_age_ms, sos_id, gps_utc,
-                 rx_ms, queued, boot_id, arrival_ts, age_ms)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                data["ts"], data["boat_id"], int(data["gps_fix"]),
-                data["lat"], data["lng"], data["speed_kmph"],
-                data["roll"], data["pitch"], data["sea_condition"],
-                int(data["sos"]), data["rssi"],
-                data["seq"], data["fix_age_ms"], data["sos_id"], data["gps_utc"],
-                data["rx_ms"],
-                None if data["queued"] is None else int(bool(data["queued"])),
-                data["boot_id"], data["arrival_ts"], data["age_ms"]
-            )
+            f"INSERT INTO packets ({', '.join(PACKET_COLUMNS)}) "
+            f"VALUES ({', '.join('?' * len(PACKET_COLUMNS))})",
+            [row[c] for c in PACKET_COLUMNS]  # bools store as 0/1
         )
         db_conn.commit()
     return True

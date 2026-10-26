@@ -51,12 +51,17 @@ def test_parser_formats():
     post(c, "B1,0,0.000000,0.000000,0.0,1.0,2.0,calm,0,7,-1,0,0")  # 13-field
     assert backend.latest_data["seq"] == 7 and backend.latest_data["fix_age_ms"] == -1
     post(c, pkt(seq=8, boot_id=4000000000))  # 14-field, uint32 bootId
-    assert backend.latest_data["boot_id"] == 4000000000
-    # Malformed / wrong field count change nothing.
+    assert backend.latest_data["boot_id"] == 4000000000 and backend.latest_data["batt_v"] is None
+    post(c, pkt(seq=9, boot_id=1) + ",7.41,1")  # 16-field: battV, battLow
+    assert backend.latest_data["batt_v"] == 7.41 and backend.latest_data["batt_low"] == 1
+    # Malformed / wrong field count / non-finite numbers change nothing.
     post(c, "B1,1,x,121.6,0.0,1.0,2.0,calm,1,12,150,305419898,12346078,1")
     post(c, "B1,1,2")
-    assert backend.latest_data["seq"] == 8
-    assert len(c.get("/history").get_json()) == 3
+    post(c, pkt(seq=10, boot_id=1) + ",nan,0")
+    post(c, "B1,1,inf,121.6,0.0,1.0,2.0,calm,0")
+    assert backend.latest_data["seq"] == 9
+    assert len(c.get("/history").get_json()) == 4
+    assert c.get("/history").get_json()[0]["batt_v"] == 7.41
 
 
 def test_ack_flow():
