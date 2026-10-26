@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>MB BNHS — Live Status</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Rajdhani:wght@500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" />
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+  :root{
+    --bg:#070b10; --panel:#111922; --panel-2:#0d141c; --border:#1e2b38;
+    --text:#e6edf3; --muted:#6d8195; --cyan:#22d3ee; --green:#34e5a1;
+    --amber:#ffb224; --red:#ff3b4e; --shadow: 0 8px 24px rgba(0,0,0,0.35);
+  }
+  *{box-sizing:border-box;}
+  html,body{margin:0;padding:0;}
+  body{
+    background:
+      radial-gradient(1200px 600px at 15% -10%, rgba(34,211,238,0.06), transparent 60%),
+      radial-gradient(900px 500px at 100% 0%, rgba(52,229,161,0.05), transparent 55%),
+      var(--bg);
+    color:var(--text); font-family:'Inter', system-ui, sans-serif;
+    min-height:100vh; padding:28px 20px 60px;
+  }
+  .app{max-width:1180px;margin:0 auto;}
+  .topbar{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:16px;padding-bottom:18px;border-bottom:1px solid var(--border);}
+  .brand{display:flex;align-items:flex-start;gap:12px;}
+  .dot{width:12px;height:12px;border-radius:50%;margin-top:8px;background:var(--amber);animation:pulseDot 1.8s infinite;flex-shrink:0;}
+  .dot.fix{background:var(--green);animation-name:pulseDotGreen;}
+  .dot.offline{background:var(--red);animation-name:pulseDotRed;}
+  @keyframes pulseDot{0%{box-shadow:0 0 0 0 rgba(255,178,36,0.55);}70%{box-shadow:0 0 0 10px rgba(255,178,36,0);}100%{box-shadow:0 0 0 0 rgba(255,178,36,0);}}
+  @keyframes pulseDotGreen{0%{box-shadow:0 0 0 0 rgba(52,229,161,0.55);}70%{box-shadow:0 0 0 10px rgba(52,229,161,0);}100%{box-shadow:0 0 0 0 rgba(52,229,161,0);}}
+  @keyframes pulseDotRed{0%{box-shadow:0 0 0 0 rgba(255,59,78,0.55);}70%{box-shadow:0 0 0 10px rgba(255,59,78,0);}100%{box-shadow:0 0 0 0 rgba(255,59,78,0);}}
+  h1{font-family:'Rajdhani',sans-serif;font-weight:700;font-size:30px;margin:0;}
+  .sub{margin:4px 0 0;color:var(--muted);font-size:13px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+  .live-badge{font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:1px;color:var(--red);border:1px solid rgba(255,59,78,0.4);background:rgba(255,59,78,0.08);padding:2px 6px;border-radius:4px;display:inline-flex;align-items:center;gap:5px;}
+  .live-badge::before{content:'';width:6px;height:6px;border-radius:50%;background:var(--red);animation:blink 1.4s infinite;}
+  .live-badge.off{color:var(--muted);border-color:var(--border);background:rgba(255,255,255,0.03);}
+  .live-badge.off::before{background:var(--muted);animation:none;}
+  @keyframes blink{0%,100%{opacity:1;}50%{opacity:0.25;}}
+  .stat-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:20px;}
+  @media(max-width:900px){.stat-grid{grid-template-columns:repeat(2,1fr);}}
+  @media(max-width:520px){.stat-grid{grid-template-columns:1fr;}}
+  .card{background:linear-gradient(180deg,var(--panel),var(--panel-2));border:1px solid var(--border);border-radius:14px;padding:16px 18px;box-shadow:var(--shadow);position:relative;overflow:hidden;transition:border-color .3s ease, box-shadow .3s ease;}
+  .card .label{color:var(--muted);font-size:12.5px;display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;}
+  .card .value{font-family:'Rajdhani',sans-serif;font-weight:700;font-size:26px;}
+  .mono{font-family:'JetBrains Mono',monospace;font-weight:600;}
+  .card.warn .value{color:var(--amber);}
+  .card.good .value{color:var(--green);}
+  .card.alert{border-color:rgba(255,59,78,0.6);box-shadow:0 0 0 1px rgba(255,59,78,0.25), 0 0 22px rgba(255,59,78,0.25);}
+  .card.alert .value{color:var(--red);}
+  .speed-track{height:8px;border-radius:5px;background:#0a1119;border:1px solid var(--border);overflow:hidden;margin-top:10px;}
+  .speed-fill{height:100%;border-radius:5px;background:linear-gradient(90deg,var(--cyan),var(--green));width:0%;transition:width .6s ease;}
+  .bars{display:flex;align-items:flex-end;gap:3px;height:22px;margin-top:8px;}
+  .bars span{flex:1;background:#1a2530;border-radius:2px;transition:background .4s ease;}
+  .bars span:nth-child(1){height:35%;} .bars span:nth-child(2){height:50%;} .bars span:nth-child(3){height:65%;} .bars span:nth-child(4){height:80%;} .bars span:nth-child(5){height:100%;}
+  .horizon{width:52px;height:52px;border-radius:50%;border:1px solid var(--border);background:#0a1119;position:relative;overflow:hidden;margin-top:6px;}
+  .horizon .sky{position:absolute;left:-30%;right:-30%;top:50%;height:200%;background:linear-gradient(180deg,rgba(34,211,238,0.35),rgba(34,211,238,0.05) 40%);transform-origin:center top;}
+  .horizon .line{position:absolute;left:-30%;right:-30%;top:0;height:2px;background:var(--cyan);}
+  .wave-wrap{height:26px;margin-top:8px;} .wave-wrap svg{width:100%;height:100%;display:block;}
+  .wave-path{fill:none;stroke-width:2;stroke:var(--green);}
+  .lower-grid{display:grid;grid-template-columns:1.4fr 1fr;gap:16px;}
+  @media(max-width:900px){.lower-grid{grid-template-columns:1fr;}}
+  .panel{background:linear-gradient(180deg,var(--panel),var(--panel-2));border:1px solid var(--border);border-radius:16px;padding:16px;box-shadow:var(--shadow);display:flex;flex-direction:column;}
+  .panel-head{font-family:'Rajdhani',sans-serif;font-weight:600;font-size:15px;letter-spacing:1.5px;text-transform:uppercase;color:var(--muted);margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;}
+  #map{width:100%;height:340px;border-radius:12px;border:1px solid var(--border);background:#0a1119;}
+  .map-caption{margin-top:10px;font-size:12.5px;color:var(--muted);display:flex;justify-content:space-between;font-family:'JetBrains Mono',monospace;flex-wrap:wrap;gap:6px;}
+  .map-caption b{color:var(--text);font-weight:600;}
+  .log-panel ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px;max-height:340px;overflow-y:auto;}
+  .log-panel li{font-size:12.5px;line-height:1.4;padding:9px 10px;border-radius:8px;background:rgba(255,255,255,0.02);border-left:3px solid var(--border);animation:logIn .35s ease;}
+  .log-panel li .t{color:var(--muted);font-family:'JetBrains Mono',monospace;font-size:11px;margin-right:6px;}
+  .log-panel li.info{border-left-color:var(--cyan);}
+  .log-panel li.good{border-left-color:var(--green);}
+  .log-panel li.warn{border-left-color:var(--amber);}
+  .log-panel li.danger{border-left-color:var(--red);background:rgba(255,59,78,0.07);}
+  @keyframes logIn{from{opacity:0;transform:translateY(-4px);}to{opacity:1;transform:translateY(0);}}
+  .banner{display:none;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:rgba(255,59,78,0.1);border:1px solid rgba(255,59,78,0.4);color:#ffb3ba;padding:12px 16px;border-radius:12px;margin-bottom:18px;font-size:13.5px;}
+  .banner.show{display:flex;}
+  .banner button{background:transparent;border:1px solid rgba(255,59,78,0.5);color:#ffdde0;padding:6px 12px;border-radius:8px;cursor:pointer;font-size:12.5px;}
+  .demo-banner{display:none;align-items:center;gap:8px;background:rgba(255,178,36,0.08);border:1px solid rgba(255,178,36,0.35);color:#ffd48a;padding:10px 14px;border-radius:10px;margin-bottom:18px;font-size:12.5px;}
+  .demo-banner.show{display:flex;}
+  .boat-dot{width:16px;height:16px;border-radius:50%;background:var(--cyan);border:2px solid #08131a;animation:boatPulse 1.6s infinite;}
+  .boat-dot.sos{background:var(--red);}
+  @keyframes boatPulse{0%{box-shadow:0 0 0 0 rgba(34,211,238,0.5);}70%{box-shadow:0 0 0 12px rgba(34,211,238,0);}100%{box-shadow:0 0 0 0 rgba(34,211,238,0);}}
+  .leaflet-container{background:#0a1119 !important;font-family:'Inter',sans-serif;}
+  .emergency-overlay{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 50% 40%, rgba(120,0,10,0.55), rgba(4,0,1,0.92));backdrop-filter:blur(3px);animation:fadeIn .25s ease;}
+  .emergency-overlay.hidden{display:none;}
+  @keyframes fadeIn{from{opacity:0;}to{opacity:1;}}
+  .emergency-content{text-align:center;color:#fff;padding:40px 36px;border-radius:22px;border:1px solid rgba(255,255,255,0.15);background:rgba(20,4,6,0.55);max-width:440px;width:92%;box-shadow:0 20px 60px rgba(0,0,0,0.6);}
+  .siren{width:64px;height:64px;margin:0 auto 14px;border-radius:50%;background:var(--red);position:relative;animation:sirenPulse 1s infinite;box-shadow:0 0 40px 10px rgba(255,59,78,0.55);}
+  .siren::before{content:'!';font-family:'Rajdhani',sans-serif;font-weight:700;font-size:34px;position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#1a0002;}
+  @keyframes sirenPulse{0%,100%{transform:scale(1);}50%{transform:scale(1.12);}}
+  .emergency-content h2{font-family:'Rajdhani',sans-serif;font-weight:700;font-size:26px;margin:0 0 4px;color:#ff5b6c;}
+  .emergency-content p{margin:2px 0;color:#f2c9cc;font-size:13.5px;}
+  .coords-highlight{margin:18px 0 10px;font-family:'JetBrains Mono',monospace;font-weight:700;font-size:20px;color:#fff;background:rgba(255,59,78,0.18);border:1px solid rgba(255,255,255,0.25);border-radius:10px;padding:10px 14px;}
+  .em-time{font-size:12px;color:#e3a9ad;margin-bottom:18px;}
+  #ackBtn{font-family:'Rajdhani',sans-serif;font-weight:700;font-size:15px;background:#fff;color:#8a0018;border:none;border-radius:10px;padding:12px 26px;cursor:pointer;}
+  #ackBtn:hover{background:#ffe3e5;}
+</style>
+</head>
+<body>
+
+<div class="app">
+  <div class="topbar">
+    <div class="brand">
+      <span class="dot" id="statusDot"></span>
+      <div>
+        <h1 id="boatName">MB BNHS — live status</h1>
+        <p class="sub">Boat <b id="boatId" class="mono">--</b> — updated <span id="clock" class="mono"></span><span class="live-badge" id="liveBadge">LIVE</span></p>
+      </div>
+    </div>
+  </div>
+
+  <div class="demo-banner" id="demoBanner">
+    ⚠ Backend unreachable — showing simulated demo data until <span class="mono" id="demoUrl">/latest</span> responds.
+  </div>
+
+  <div class="banner" id="ackBanner">
+    <span>⚠ SOS acknowledged — awaiting rescue coordination.</span>
+    <button id="clearBanner">Clear</button>
+  </div>
+
+  <div class="stat-grid">
+    <div class="card warn" id="cardFix">
+      <div class="label">GPS Fix <span id="fixIcon">◐</span></div>
+      <div class="value" id="fixValue">No fix</div>
+    </div>
+
+    <div class="card" id="cardSpeed">
+      <div class="label">Speed <span>↝</span></div>
+      <div class="value mono"><span id="speedValue">0.0</span> km/h</div>
+      <div class="speed-track"><div class="speed-fill" id="speedFill"></div></div>
+    </div>
+
+    <div class="card good" id="cardStatus">
+      <div class="label">Trip Status <span>⏱</span></div>
+      <div class="value" id="statusValue">--</div>
+    </div>
+
+    <div class="card" id="cardSignal">
+      <div class="label">Signal (RSSI) <span>▂▄▆</span></div>
+      <div class="value mono"><span id="signalValue">--</span> dBm</div>
+      <div class="bars" id="signalBars">
+        <span></span><span></span><span></span><span></span><span></span>
+      </div>
+    </div>
+
+    <div class="card good" id="cardSea">
+      <div class="label">Onboard Motion <span>🌊</span></div>
+      <div class="value" id="seaValue">--</div>
+      <div class="wave-wrap">
+        <svg viewBox="0 0 120 26" preserveAspectRatio="none">
+          <path class="wave-path" id="wavePath" d="M0,13 Q15,5 30,13 T60,13 T90,13 T120,13" />
+        </svg>
+      </div>
+    </div>
+
+    <div class="card" id="cardWeather">
+      <div class="label">Regional Weather <span>🌬</span></div>
+      <div class="value mono"><span id="windValue">--</span> km/h wind</div>
+    </div>
+
+    <div class="card" id="cardLat">
+      <div class="label">Latitude</div>
+      <div class="value mono" id="latValue">0.000000</div>
+    </div>
+
+    <div class="card" id="cardLon">
+      <div class="label">Longitude</div>
+      <div class="value mono" id="lonValue">0.000000</div>
+    </div>
+
+    <div class="card" id="cardRoll">
+      <div class="label">Roll</div>
+      <div class="value mono"><span id="rollValue">0.0</span>°</div>
+      <div class="horizon"><div class="sky" id="rollSky"><div class="line"></div></div></div>
+    </div>
+
+    <div class="card" id="cardPitch">
+      <div class="label">Pitch</div>
+      <div class="value mono"><span id="pitchValue">0.0</span>°</div>
+      <div class="horizon"><div class="sky" id="pitchSky"><div class="line"></div></div></div>
+    </div>
+  </div>
+
+  <div class="lower-grid">
+    <div class="panel plotter-panel">
+      <div class="panel-head">Live Position <span class="mono" id="fixLabel" style="font-size:11px;">--</span></div>
+      <div id="map"></div>
+      <div class="map-caption">
+        <span>Source: <b>OpenStreetMap / CARTO</b></span>
+        <span id="mapStatus">Waiting for data…</span>
+      </div>
+    </div>
+
+    <div class="panel log-panel">
+      <div class="panel-head">Activity Log</div>
+      <ul id="logList"></ul>
+    </div>
+  </div>
+</div>
+
+<div class="emergency-overlay hidden" id="emergencyOverlay" role="alertdialog" aria-modal="true" aria-labelledby="emTitle">
+  <div class="emergency-content">
+    <div class="siren"></div>
+    <h2 id="emTitle">EMERGENCY — SOS ACTIVATED</h2>
+    <p id="emBoat">MB BNHS</p>
+    <div class="coords-highlight" id="emCoords">LAT -- · LON --</div>
+    <p class="em-time" id="emTime"></p>
+    <button id="ackBtn">Acknowledge</button>
+  </div>
+</div>
+
+<script>
+(function(){
+  const FALLBACK_CENTER = [10.2934, 123.9022];
+  const state = {
+    connected:false, demoMode:false, boat_id:'--', gps_fix:false,
+    lat:null, lng:null, speed_kmph:0, roll:0, pitch:0,
+    sea_condition:'--', sos:false, rssi:null, trail:[],
+    overdue_status:'no_data', weather:null
+  };
+  let overlayShown = false, ackShown = false, failCount = 0;
+
+  function fmt(n,d){ return (n===null || n===undefined || isNaN(n)) ? '--' : Number(n).toFixed(d); }
+  function pad(n){ return n.toString().padStart(2,'0'); }
+  function nowClock(){
+    const d = new Date();
+    let h = d.getHours(); const m = d.getMinutes(), s = d.getSeconds();
+    const ampm = h >= 12 ? 'PM':'AM';
+    h = h % 12; if(h===0) h = 12;
+    return `${pad(h)}:${pad(m)}:${pad(s)} ${ampm}`;
+  }
+  function addLog(msg, type){
+    const ul = document.getElementById('logList');
+    const li = document.createElement('li');
+    li.className = type || 'info';
+    li.innerHTML = `<span class="t">${nowClock()}</span>${msg}`;
+    ul.prepend(li);
+    while(ul.children.length > 40) ul.removeChild(ul.lastChild);
+  }
+
+  setInterval(()=>{ document.getElementById('clock').textContent = nowClock(); }, 1000);
+  document.getElementById('clock').textContent = nowClock();
+
+  const map = L.map('map', { zoomControl:true, attributionControl:true }).setView(FALLBACK_CENTER, 14);
+  L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+    subdomains:'abcd', maxZoom:19, attribution:'&copy; OpenStreetMap contributors &copy; CARTO'
+  }).addTo(map);
+
+  const boatIcon = L.divIcon({ className:'', html:'<div class="boat-dot" id="boatDot"></div>', iconSize:[16,16], iconAnchor:[8,8] });
+  const marker = L.marker(FALLBACK_CENTER, { icon:boatIcon }).addTo(map);
+  const trailLine = L.polyline([], { color:'#34e5a1', weight:2, opacity:0.7 }).addTo(map);
+  let mapCentered = false;
+
+  function updateMap(){
+    if(!state.gps_fix || state.lat===null || state.lng===null) return;
+    const latlng = [state.lat, state.lng];
+    marker.setLatLng(latlng);
+    document.getElementById('boatDot').classList.toggle('sos', state.sos);
+    state.trail.push(latlng);
+    if(state.trail.length > 100) state.trail.shift();
+    trailLine.setLatLngs(state.trail);
+    if(!mapCentered){ map.setView(latlng, 15); mapCentered = true; }
+    else { map.panTo(latlng, { animate:true, duration:0.6 }); }
+  }
+
+  function renderFix(){
+    const dot = document.getElementById('statusDot');
+    const fixCard = document.getElementById('cardFix');
+    const fixVal = document.getElementById('fixValue');
+    const fixIcon = document.getElementById('fixIcon');
+    dot.classList.remove('offline');
+    if(state.gps_fix){
+      dot.classList.add('fix'); fixCard.classList.remove('warn'); fixCard.classList.add('good');
+      fixVal.textContent = '3D Fix'; fixIcon.textContent = '◉';
+      document.getElementById('fixLabel').textContent = 'FIX LOCKED';
+      document.getElementById('mapStatus').textContent = state.sos ? 'SOS position locked' : 'Tracking live position';
+    } else {
+      dot.classList.remove('fix'); fixCard.classList.add('warn'); fixCard.classList.remove('good');
+      fixVal.textContent = 'No fix'; fixIcon.textContent = '◐';
+      document.getElementById('fixLabel').textContent = 'SEARCHING';
+      document.getElementById('mapStatus').textContent = 'Waiting for GPS fix…';
+    }
+  }
+
+  function renderSpeed(){
+    document.getElementById('speedValue').textContent = fmt(state.speed_kmph,1);
+    const pct = Math.max(0, Math.min(100, (state.speed_kmph/30)*100));
+    document.getElementById('speedFill').style.width = pct + '%';
+  }
+
+  function renderStatus(){
+    const card = document.getElementById('cardStatus');
+    const val = document.getElementById('statusValue');
+    const labels = { no_data:'No data yet', on_time:'On time', overdue:'Overdue', lost_contact:'Lost contact' };
+    val.textContent = labels[state.overdue_status] || '--';
+    card.className = 'card';
+    if(state.overdue_status === 'on_time') card.classList.add('good');
+    else if(state.overdue_status === 'overdue') card.classList.add('warn');
+    else if(state.overdue_status === 'lost_contact') card.classList.add('alert');
+  }
+
+  function renderSea(){
+    document.getElementById('seaValue').textContent = state.sea_condition || '--';
+    const card = document.getElementById('cardSea');
+    const path = document.getElementById('wavePath');
+    let amp = 5, color = '#34e5a1', cls = 'good';
+    const s = (state.sea_condition||'').toLowerCase();
+    if(s==='rough'){ amp=13; color='#ff3b4e'; cls='alert'; }
+    path.style.stroke = color;
+    path.setAttribute('d', `M0,13 Q15,${13-amp} 30,13 T60,13 T90,13 T120,13`);
+    card.className = 'card ' + cls;
+  }
+
+  function renderWeather(){
+    if(state.weather && state.weather.wind_speed_kmh !== undefined){
+      document.getElementById('windValue').textContent = fmt(state.weather.wind_speed_kmh, 1);
+    } else {
+      document.getElementById('windValue').textContent = '--';
+    }
+  }
+
+  function renderSignal(){
+    document.getElementById('signalValue').textContent = state.rssi===null ? '--' : Math.round(state.rssi);
+    const bars = document.querySelectorAll('#signalBars span');
+    let level = 1, color = '#ff3b4e';
+    const r = state.rssi;
+    if(r===null){ level=0; }
+    else if(r > -95){ level=5; color='#34e5a1'; }
+    else if(r > -105){ level=4; color='#34e5a1'; }
+    else if(r > -115){ level=3; color='#ffb224'; }
+    else if(r > -125){ level=2; color='#ffb224'; }
+    else { level=1; color='#ff3b4e'; }
+    bars.forEach((b,i)=>{ b.style.background = (i < level) ? color : '#1a2530'; });
+  }
+
+  function renderLatLon(){
+    document.getElementById('latValue').textContent = state.gps_fix ? fmt(state.lat,6) : '0.000000';
+    document.getElementById('lonValue').textContent = state.gps_fix ? fmt(state.lng,6) : '0.000000';
+  }
+
+  function renderTilt(id, deg){
+    const sky = document.getElementById(id);
+    const shift = Math.max(-18, Math.min(18, deg*6));
+    sky.style.transform = `rotate(${deg}deg) translateY(${shift}px)`;
+  }
+  function renderRollPitch(){
+    document.getElementById('rollValue').textContent = fmt(state.roll,1);
+    document.getElementById('pitchValue').textContent = fmt(state.pitch,1);
+    renderTilt('rollSky', state.roll||0);
+    renderTilt('pitchSky', state.pitch||0);
+  }
+
+  function renderHeader(){
+    document.getElementById('boatId').textContent = state.boat_id || '--';
+  }
+
+  function renderAll(){
+    renderFix(); renderSpeed(); renderStatus(); renderSea(); renderWeather();
+    renderSignal(); renderLatLon(); renderRollPitch(); renderHeader();
+    updateMap();
+  }
+
+  function beep(){
+    try{
+      const ctxA = new (window.AudioContext || window.webkitAudioContext)();
+      const o = ctxA.createOscillator();
+      const g = ctxA.createGain();
+      o.type = 'square'; o.frequency.value = 880; g.gain.value = 0.06;
+      o.connect(g); g.connect(ctxA.destination); o.start();
+      let toggles = 0;
+      const iv = setInterval(()=>{
+        o.frequency.value = o.frequency.value === 880 ? 660 : 880;
+        toggles++;
+        if(toggles>5){ clearInterval(iv); o.stop(); ctxA.close(); }
+      }, 180);
+    }catch(e){}
+  }
+
+  function showEmergencyOverlay(reason){
+    const latTxt = state.gps_fix ? fmt(state.lat,6) : 'NO FIX';
+    const lonTxt = state.gps_fix ? fmt(state.lng,6) : 'NO FIX';
+    document.getElementById('emBoat').textContent = `${document.getElementById('boatName').textContent.split('—')[0].trim()} · Boat ${state.boat_id}`;
+    document.getElementById('emCoords').textContent = `LAT ${latTxt} · LON ${lonTxt}`;
+    document.getElementById('emTime').textContent = 'Triggered at ' + nowClock();
+    document.getElementById('emergencyOverlay').classList.remove('hidden');
+    document.getElementById('cardLat').classList.add('alert');
+    document.getElementById('cardLon').classList.add('alert');
+    addLog(`🚨 <b>SOS ACTIVATED</b> (${reason}) — last position ${latTxt}, ${lonTxt}`, 'danger');
+    beep();
+    overlayShown = true; ackShown = false;
+  }
+
+  function handleSosState(){
+    if(state.sos && !overlayShown && !ackShown){
+      showEmergencyOverlay('hardware button');
+    }
+    if(!state.sos){
+      if(overlayShown || ackShown){
+        document.getElementById('emergencyOverlay').classList.add('hidden');
+        document.getElementById('ackBanner').classList.remove('show');
+        document.getElementById('cardLat').classList.remove('alert');
+        document.getElementById('cardLon').classList.remove('alert');
+        overlayShown = false; ackShown = false;
+        addLog('SOS cleared by device — situation resolved', 'good');
+      }
+    }
+  }
+
+  document.getElementById('ackBtn').addEventListener('click', function(){
+    document.getElementById('emergencyOverlay').classList.add('hidden');
+    document.getElementById('ackBanner').classList.add('show');
+    overlayShown = false; ackShown = true;
+    addLog('SOS acknowledged by crew — coordinating response', 'warn');
+  });
+
+  document.getElementById('clearBanner').addEventListener('click', function(){
+    document.getElementById('ackBanner').classList.remove('show');
+    document.getElementById('cardLat').classList.remove('alert');
+    document.getElementById('cardLon').classList.remove('alert');
+    ackShown = false;
+    addLog('SOS cleared on dashboard — situation resolved', 'good');
+  });
+
+  let backendUrl = '/latest';
+
+  function setConn(ok){
+    const badge = document.getElementById('liveBadge');
+    state.connected = ok;
+    if(ok){
+      badge.classList.remove('off'); badge.textContent = 'LIVE';
+      failCount = 0;
+      if(state.demoMode){
+        state.demoMode = false;
+        document.getElementById('demoBanner').classList.remove('show');
+        addLog('Backend reconnected — showing live telemetry', 'good');
+      }
+    } else {
+      badge.classList.add('off'); badge.textContent = 'OFFLINE';
+    }
+  }
+
+  async function poll(){
+    try{
+      const res = await fetch(backendUrl, { cache:'no-store' });
+      if(!res.ok) throw new Error('bad status');
+      const data = await res.json();
+      if(!data || Object.keys(data).length === 0){
+        setConn(true);
+        document.getElementById('mapStatus').textContent = 'Connected — waiting for first packet…';
+        return;
+      }
+      setConn(true);
+      state.boat_id = data.boat_id ?? state.boat_id;
+      state.gps_fix = !!data.gps_fix;
+      state.lat = data.lat ?? state.lat;
+      state.lng = data.lng ?? state.lng;
+      state.speed_kmph = data.speed_kmph ?? 0;
+      state.roll = data.roll ?? 0;
+      state.pitch = data.pitch ?? 0;
+      state.sea_condition = data.sea_condition ?? '--';
+      state.sos = !!data.sos;
+      state.rssi = (data.rssi === undefined) ? null : data.rssi;
+      state.overdue_status = data.overdue_status ?? 'no_data';
+      state.weather = data.weather ?? null;
+      renderAll();
+      handleSosState();
+    } catch(err){
+      failCount++;
+      if(failCount >= 3){
+        setConn(false);
+        if(!state.demoMode){
+          state.demoMode = true;
+          document.getElementById('demoUrl').textContent = backendUrl;
+          document.getElementById('demoBanner').classList.add('show');
+          addLog('Backend unreachable — switched to demo data', 'warn');
+        }
+        runDemoStep();
+        renderAll();
+      }
+    }
+  }
+
+  function runDemoStep(){
+    if(!state._demoInit){
+      state._demoInit = true;
+      state.boat_id = 'B1-DEMO'; state.gps_fix = true;
+      state.lat = FALLBACK_CENTER[0]; state.lng = FALLBACK_CENTER[1];
+      state.rssi = -100; state.sea_condition = 'calm';
+    }
+    state.speed_kmph = Math.max(0, state.speed_kmph + (Math.random()-0.45)*1.2);
+    state.rssi += (Math.random()-0.5)*3;
+    state.roll = Math.max(-8, Math.min(8, state.roll + (Math.random()-0.5)*0.6));
+    state.pitch = Math.max(-8, Math.min(8, state.pitch + (Math.random()-0.5)*0.5));
+    state.lat = FALLBACK_CENTER[0] + Math.sin(Date.now()/9000)*0.0009;
+    state.lng = FALLBACK_CENTER[1] + Math.cos(Date.now()/11000)*0.0009;
+  }
+
+  addLog('Dashboard loaded — connecting to backend…', 'info');
+  renderAll();
+  poll();
+  setInterval(poll, 1500);
+})();
+</script>
+</body>
+</html>

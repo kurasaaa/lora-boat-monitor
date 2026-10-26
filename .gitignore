@@ -1,0 +1,5 @@
+secrets.h
+**/secrets.h
+*.db
+__pycache__/
+build/
