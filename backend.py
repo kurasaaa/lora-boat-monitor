@@ -69,8 +69,9 @@ APPENDED_FIELDS = [
     ("batt_v", finite_float),            # volts, -1 = not measured yet
     ("batt_low", int),                   # 16 fields
     ("sos_type", int),                   # 17 fields; see SOS_TYPES
+    ("water", int),                      # 18 fields; 1 = ingress confirmed
 ]
-VALID_FIELD_COUNTS = (LEGACY_FIELDS, 13, 14, 16, 17)
+VALID_FIELD_COUNTS = (LEGACY_FIELDS, 13, 14, 16, 17, 18)
 
 # packets table columns, in insert order (also returned by /history).
 PACKET_COLUMNS = ["ts", "boat_id", "gps_fix", "lat", "lng", "speed_kmph", "roll", "pitch",
@@ -117,7 +118,7 @@ def init_db():
                 ("packets", "boot_id", "INTEGER"),
                 ("packets", "arrival_ts", "REAL"), ("packets", "age_ms", "INTEGER"),
                 ("packets", "batt_v", "REAL"), ("packets", "batt_low", "INTEGER"),
-                ("packets", "sos_type", "INTEGER"),
+                ("packets", "sos_type", "INTEGER"), ("packets", "water", "INTEGER"),
                 ("sos_events", "sos_id", "INTEGER"), ("sos_events", "sos_type", "INTEGER"),
                 ("sos_events", "received_ts", "REAL"), ("sos_events", "stored_ts", "REAL"),
                 ("sos_events", "displayed_ts", "REAL"), ("sos_events", "ack_ts", "REAL")]:

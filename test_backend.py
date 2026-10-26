@@ -176,6 +176,10 @@ def test_sos_type():
     assert ev["sos_type"] == 2 and len(sos_rows(c)) == 1, ev
     assert webhook_calls[0]["sos_type"] == 2 and "auto_tilt" in webhook_calls[0]["text"]
     assert c.get("/history?limit=1").get_json()[0]["sos_type"] == 2
+    # 18 fields: water ingress event with water=1.
+    post(c, pkt(sos=1, seq=4, sos_id=302, boot_id=2) + ",7.40,0,3,1")
+    assert backend.latest_data["water"] == 1
+    assert [r["sos_type"] for r in sos_rows(c) if r["sos_id"] == 302] == [3]
     # Older firmware: no sos_type -> None, still an event.
     post(c, pkt(sos=1, seq=3, sos_id=301, boot_id=2))
     assert c.get("/latest").get_json()["active_sos"]["sos_type"] is None

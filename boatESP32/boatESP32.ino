@@ -17,6 +17,8 @@
 // 21/22| MPU6050 SDA/SCL             | I2C
 // 13   | SOS button to GND           | INPUT_PULLUP, FALLING ISR
 // 34   | Battery divider midpoint    | ADC1_CH6, input-only, no internal pull
+// 33   | Water sensor sense          | float: INPUT_PULLUP to GND; probe: INPUT_PULLDOWN
+// 25   | Water probe drive           | probe build only; HIGH only while sampling
 // ===============================================
 
 // ---- GPS setup ----
@@ -37,11 +39,11 @@ const int  LORA_SF       = 9;
 const long LORA_BW       = 125000;
 const int  LORA_TX_POWER = 17;            // dBm; check against NTC limits for the band/module
 const unsigned long SEND_INTERVAL = 2000; // boat periodic TX interval, ms
-const int  LORA_MAX_PAYLOAD = 114;        // bytes; longest packet the boat builds (worst case 113)
+const int  LORA_MAX_PAYLOAD = 116;        // bytes; longest packet the boat builds (worst case 115)
 
 // Time on air, Semtech AN1200.13: CR 4/5, explicit header, CRC on, 8-symbol
 // preamble, LDRO exactly as LoRa.setLdoFlag() decides it.
-// SF9/125 kHz, 114 B -> 4.096 ms/symbol, 12.25 + 138 symbols ~= 615 ms.
+// SF9/125 kHz, 116 B -> 4.096 ms/symbol, 12.25 + 138 symbols ~= 615 ms.
 constexpr uint32_t loraAirtimeMs(int sf, long bw, int payloadLen) {
   uint32_t tsymUs = (uint32_t)((1ULL << sf) * 1000000ULL / bw);
   int de = 1000 / (bw / (1L << sf)) > 16 ? 1 : 0; // library's integer math (SF11/125k: 16 -> off)
@@ -85,6 +87,19 @@ constexpr float TILT_ALARM_DEG = 45.0f;          // PLACEHOLDER — justify in s
 const unsigned long TILT_ALARM_MS = 10000;   // PLACEHOLDER — justify in study (continuous)
 constexpr float TILT_REARM_HYST_DEG = 10.0f;     // PLACEHOLDER — justify in study (re-arm below 35 deg)
 const unsigned long TILT_REARM_MS = 5000;    // PLACEHOLDER — justify in study (continuous)
+
+// Water ingress (P2.4). Sensor not chosen yet: 0 = float switch (recommended),
+// 1 = two-wire conductive probe. Probe limits: digital read against the
+// ~45k internal pull-down, so high-resistance fresh water may not register,
+// and salt water corrodes the electrodes even with pulsed drive.
+#define WATER_SENSOR_PROBE 0
+const uint8_t WATER_PIN = 33;
+const uint8_t WATER_PROBE_DRIVE_PIN = 25;
+const int WATER_FLOAT_WET_LEVEL = LOW;           // float switch closes to GND when lifted; flip for NC/inverted mount
+const unsigned long WATER_SAMPLE_MS = 500;
+const unsigned long WATER_PROBE_SETTLE_US = 100; // drive-to-read delay, spread over loop() passes
+const unsigned long WATER_CONFIRM_MS = 3000;     // PLACEHOLDER — justify in study (ignore splashes)
+const unsigned long WATER_CLEAR_MS = 10000;      // PLACEHOLDER — justify in study (continuous dry to re-arm)
 // ===== end Phase 2 config =====
 
 // ---- MPU6050 setup ----
@@ -206,6 +221,81 @@ static_assert(simulateTilt(5, 60000, false) == 1, "capsized (|roll| ~170) alarms
 
 TiltState tiltState = {true, false, 0, TILT_EVENT_NONE};
 
+// Water confirm/clear state machine, same shape as tiltStep(). water becomes
+// 1 after WATER_CONFIRM_MS of continuous wet samples (fires the SOS once) and
+// returns to 0 (re-armed) after WATER_CLEAR_MS of continuous dry samples.
+const int8_t WATER_EVENT_NONE = 0, WATER_EVENT_ALARM = 1, WATER_EVENT_CLEAR = 2;
+struct WaterState {
+  bool water;
+  bool timing;
+  unsigned long since;
+  int8_t event;
+};
+constexpr WaterState waterStep(WaterState s, bool wet, unsigned long now);  // Arduino auto-prototypes land above the struct
+
+constexpr WaterState waterStep(WaterState s, bool wet, unsigned long now) {
+  s.event = WATER_EVENT_NONE;
+  if (s.water == wet) {  // no change pending: dry while clear, or wet while confirmed
+    s.timing = false;
+    return s;
+  }
+  if (!s.timing) {
+    s.timing = true;
+    s.since = now;
+    return s;
+  }
+  if (!s.water && now - s.since >= WATER_CONFIRM_MS) {
+    s.water = true;
+    s.timing = false;
+    s.event = WATER_EVENT_ALARM;
+  } else if (s.water && now - s.since >= WATER_CLEAR_MS) {
+    s.water = false;
+    s.timing = false;
+    s.event = WATER_EVENT_CLEAR;
+  }
+  return s;
+}
+
+// Compile-time check at the real 500 ms sample rate.
+constexpr bool waterProfile(int profile, unsigned long t) {
+  switch (profile) {
+    case 0: return true;                                    // sustained ingress
+    case 1: return t >= 1000 && t < 2000;                   // 1 s splash
+    case 2: return (t / 500) % 2 == 0;                      // wet/dry alternating every sample
+    case 3: return t < 2500 || (t >= 3000 && t < 6500);     // one dry sample restarts the confirm
+    case 4: return t < 4000 || t >= 15000;                  // confirm, 11 s dry (clear), wet again
+    case 5: return t < 4000 || (t >= 9000 && t < 13000);    // wet again before WATER_CLEAR_MS: no 2nd alarm
+    default: return false;
+  }
+}
+constexpr unsigned long simulateWater(int profile, unsigned long durationMs, bool firstAlarmMs) {
+  WaterState s = {false, false, 0, WATER_EVENT_NONE};
+  unsigned long alarms = 0;
+  for (unsigned long t = 0; t <= durationMs; t += WATER_SAMPLE_MS) {
+    s = waterStep(s, waterProfile(profile, t), t);
+    if (s.event == WATER_EVENT_ALARM) {
+      if (firstAlarmMs) return t;
+      alarms++;
+    }
+  }
+  return firstAlarmMs ? 0 : alarms;
+}
+static_assert(simulateWater(0, 60000, true) == WATER_CONFIRM_MS, "sustained water confirms after WATER_CONFIRM_MS");
+static_assert(simulateWater(0, 60000, false) == 1, "sustained water alarms once");
+static_assert(simulateWater(1, 60000, false) == 0, "1 s splash ignored");
+static_assert(simulateWater(2, 60000, false) == 0, "intermittent wet/dry ignored");
+static_assert(simulateWater(3, 60000, true) == 3000 + WATER_CONFIRM_MS, "a dry sample restarts the confirm timer");
+static_assert(simulateWater(4, 60000, false) == 2, "re-arms after WATER_CLEAR_MS dry, alarms again");
+static_assert(simulateWater(5, 60000, false) == 1, "no second alarm without a full clear");
+
+WaterState waterState = {false, false, 0, WATER_EVENT_NONE};
+unsigned long lastWaterSampleMs = 0;
+bool waterSampled = false;
+#if WATER_SENSOR_PROBE
+bool probeDriven = false;
+unsigned long probeDriveUs = 0;
+#endif
+
 void IRAM_ATTR sosISR() {
   sosFlagRaw = true;
   sosIsrTime = millis();
@@ -243,6 +333,16 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(SOS_PIN), sosISR, FALLING);
 
   analogSetPinAttenuation(BATT_PIN, ADC_11db);  // ~0-3.1 V range, eFuse-calibrated mV
+
+#if WATER_SENSOR_PROBE
+  pinMode(WATER_PIN, INPUT_PULLDOWN);
+  pinMode(WATER_PROBE_DRIVE_PIN, OUTPUT);
+  digitalWrite(WATER_PROBE_DRIVE_PIN, LOW);
+  Serial.println("Water sensor: conductive probe (GPIO25 drive, GPIO33 sense)");
+#else
+  pinMode(WATER_PIN, INPUT_PULLUP);
+  Serial.println("Water sensor: float switch (GPIO33)");
+#endif
 
   // GPS - bigger RX buffer so we don't drop/desync NMEA sentences while
   // calibrateMPU() blocks the loop for ~2.5s at boot
@@ -291,6 +391,7 @@ void loop() {
   checkSosButton();
   updateImu();
   checkTiltAlarm();
+  checkWater();
   updateBattery();
 
   if (sosId && millis() - sosStart >= SOS_HOLD_MS) {
@@ -396,6 +497,43 @@ void raiseSos(uint8_t type) {
   lastSend = sosStart;  // repeat cadence counts from this trigger
   sendPending = true;   // send on the next free radio slot
   Serial.printf("SOS %s: new sosId 0x%08lX\n", SOS_TYPE_LABEL[type], (unsigned long)sosId);
+}
+
+void checkWater() {
+#if WATER_SENSOR_PROBE
+  // Two-phase, no delay(): drive the probe, read it on a later loop() pass
+  // once WATER_PROBE_SETTLE_US has passed, then switch the drive off again so
+  // the electrodes carry current only while sampling (slows electrolysis).
+  if (probeDriven) {
+    if (micros() - probeDriveUs < WATER_PROBE_SETTLE_US) return;
+    bool wet = digitalRead(WATER_PIN) == HIGH;
+    digitalWrite(WATER_PROBE_DRIVE_PIN, LOW);
+    probeDriven = false;
+    applyWaterSample(wet);
+    return;
+  }
+  if (waterSampled && millis() - lastWaterSampleMs < WATER_SAMPLE_MS) return;
+  waterSampled = true;
+  lastWaterSampleMs = millis();
+  digitalWrite(WATER_PROBE_DRIVE_PIN, HIGH);
+  probeDriven = true;
+  probeDriveUs = micros();
+#else
+  if (waterSampled && millis() - lastWaterSampleMs < WATER_SAMPLE_MS) return;
+  waterSampled = true;
+  lastWaterSampleMs = millis();
+  applyWaterSample(digitalRead(WATER_PIN) == WATER_FLOAT_WET_LEVEL);
+#endif
+}
+
+void applyWaterSample(bool wet) {
+  waterState = waterStep(waterState, wet, millis());
+  if (waterState.event == WATER_EVENT_ALARM) {
+    Serial.printf("WATER ALARM at %lu ms: wet for %lu ms\n", millis(), WATER_CONFIRM_MS);
+    raiseSos(SOS_TYPE_WATER);
+  } else if (waterState.event == WATER_EVENT_CLEAR) {
+    Serial.printf("WATER CLEARED / re-armed at %lu ms: dry for %lu ms\n", millis(), WATER_CLEAR_MS);
+  }
 }
 
 void checkTiltAlarm() {
@@ -552,7 +690,7 @@ void trySendPacket() {
   packet += String(pitch, 1) + ",";
   packet += seaCondition + ",";
   packet += sosId ? "1," : "0,";
-  // Fields 10-17 appended; fields 1-9 keep their order for old parsers.
+  // Fields 10-18 appended; fields 1-9 keep their order for old parsers.
   packet += String(seq++) + ",";
   packet += String(fixAgeMs) + ",";
   packet += String(sosId) + ",";
@@ -560,7 +698,8 @@ void trySendPacket() {
   packet += String(bootId) + ",";
   packet += String(battV, 2) + ",";
   packet += battLow ? "1," : "0,";
-  packet += String(sosType);
+  packet += String(sosType) + ",";
+  packet += waterState.water ? "1" : "0";
   if (packet.length() > LORA_MAX_PAYLOAD) Serial.println("WARNING: packet exceeds LORA_MAX_PAYLOAD, airtime budget invalid");
 
   LoRa.print(packet);
