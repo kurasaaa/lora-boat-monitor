@@ -38,6 +38,11 @@ db_conn = sqlite3.connect(DB_PATH, check_same_thread=False)
 # relay, etc. Leave the env var unset to disable; this is a no-op by default.
 SOS_WEBHOOK_URL = os.environ.get("SOS_WEBHOOK_URL")
 last_sos_state = False
+last_sos_id = None
+
+# Boat payload: 9 legacy fields, or 13 with seq,fixAgeMs,sosId,gpsUtc appended.
+LEGACY_FIELDS = 9
+EXTENDED_FIELDS = 13
 
 
 def init_db():
@@ -67,6 +72,15 @@ def init_db():
                 lng REAL
             )
         """)
+        # Columns added with the 13-field payload; ALTER is a no-op error on
+        # databases that already have them.
+        for table, column in [("packets", "seq"), ("packets", "fix_age_ms"),
+                              ("packets", "sos_id"), ("packets", "gps_utc"),
+                              ("sos_events", "sos_id")]:
+            try:
+                db_conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} INTEGER")
+            except sqlite3.OperationalError:
+                pass
         db_conn.commit()
 
 
@@ -77,15 +91,23 @@ def dashboard():
 
 @app.route("/data", methods=["POST"])
 def receive_data():
-    global last_seen_time, trip_start_time, last_sos_state
+    global last_seen_time, trip_start_time, last_sos_state, last_sos_id
 
     payload = request.get_json(silent=True) or {}
     raw = payload.get("raw", "")
     rssi = payload.get("rssi")
 
     parts = raw.split(",")
-    if len(parts) == 9:
+    if len(parts) in (LEGACY_FIELDS, EXTENDED_FIELDS):
         try:
+            extended = len(parts) == EXTENDED_FIELDS
+            ext = {
+                "seq": int(parts[9]) if extended else None,
+                "fix_age_ms": int(parts[10]) if extended else None,  # -1 = never had a fix
+                "sos_id": int(parts[11]) if extended else None,      # 0 when sos == 0
+                "gps_utc": int(parts[12]) if extended else None,     # HHMMSScc, 0 = no GPS time
+            }
+
             last_seen_time = time.time()
 
             if trip_start_time is None and float(parts[4]) > 1.0:
@@ -102,17 +124,24 @@ def receive_data():
                 "sea_condition": parts[7],
                 "sos": parts[8] == "1",
                 "rssi": rssi,
-                "last_seen": last_seen_time
+                "last_seen": last_seen_time,
+                **ext,
             })
             print("Updated:", latest_data)
 
             log_packet(latest_data)
 
-            # Edge-triggered: only fires once when SOS goes false -> true,
-            # not on every packet while the button stays active.
-            if latest_data["sos"] and not last_sos_state:
+            # One event per SOS: by sosId when the boat sends one (the boat
+            # repeats sos=1 for 30 s with the same ID), else on the false -> true edge.
+            if extended:
+                new_event = latest_data["sos"] and ext["sos_id"] != last_sos_id
+            else:
+                new_event = latest_data["sos"] and not last_sos_state
+            if new_event:
                 log_sos_event(latest_data)
                 notify_sos_webhook(latest_data)
+            if latest_data["sos"]:
+                last_sos_id = ext["sos_id"]
             last_sos_state = latest_data["sos"]
 
         except ValueError as e:
@@ -151,7 +180,7 @@ def get_history():
         rows = db_conn.execute(
             """
             SELECT ts, boat_id, gps_fix, lat, lng, speed_kmph, roll, pitch,
-                   sea_condition, sos, rssi
+                   sea_condition, sos, rssi, seq, fix_age_ms, sos_id, gps_utc
             FROM packets
             ORDER BY ts DESC
             LIMIT ?
@@ -160,7 +189,8 @@ def get_history():
         ).fetchall()
 
     columns = ["ts", "boat_id", "gps_fix", "lat", "lng", "speed_kmph",
-               "roll", "pitch", "sea_condition", "sos", "rssi"]
+               "roll", "pitch", "sea_condition", "sos", "rssi",
+               "seq", "fix_age_ms", "sos_id", "gps_utc"]
     history = [dict(zip(columns, row)) for row in rows]
     return jsonify(history)
 
@@ -193,14 +223,15 @@ def log_packet(data):
             """
             INSERT INTO packets
                 (ts, boat_id, gps_fix, lat, lng, speed_kmph, roll, pitch,
-                 sea_condition, sos, rssi)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 sea_condition, sos, rssi, seq, fix_age_ms, sos_id, gps_utc)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 data["last_seen"], data["boat_id"], int(data["gps_fix"]),
                 data["lat"], data["lng"], data["speed_kmph"],
                 data["roll"], data["pitch"], data["sea_condition"],
-                int(data["sos"]), data["rssi"]
+                int(data["sos"]), data["rssi"],
+                data["seq"], data["fix_age_ms"], data["sos_id"], data["gps_utc"]
             )
         )
         db_conn.commit()
@@ -209,8 +240,8 @@ def log_packet(data):
 def log_sos_event(data):
     with db_lock:
         db_conn.execute(
-            "INSERT INTO sos_events (ts, boat_id, lat, lng) VALUES (?, ?, ?, ?)",
-            (data["last_seen"], data["boat_id"], data["lat"], data["lng"])
+            "INSERT INTO sos_events (ts, boat_id, lat, lng, sos_id) VALUES (?, ?, ?, ?, ?)",
+            (data["last_seen"], data["boat_id"], data["lat"], data["lng"], data["sos_id"])
         )
         db_conn.commit()
     print("SOS EVENT LOGGED:", data["boat_id"], data["lat"], data["lng"])

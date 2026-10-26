@@ -93,6 +93,9 @@ unsigned long lastSend = 0;
 // it carries current data, and a new SOS just sets the pending flag on the
 // same slot, so it goes out on the very next free radio slot.
 bool sendPending = false;
+uint32_t seq = 0;  // +1 per transmitted packet incl. SOS repeats; restarts at 0 on reboot
+
+const uint32_t GPS_FIX_MAX_AGE_MS = 3000;
 
 void setup() {
   Serial.begin(115200);
@@ -239,10 +242,14 @@ void trySendPacket() {
   // Radio still transmitting the previous packet: stay pending, retry next loop.
   if (!LoRa.beginPacket()) return;
 
-  float lat = gps.location.isValid() ? gps.location.lat() : 0.0;
-  float lng = gps.location.isValid() ? gps.location.lng() : 0.0;
-  float speedKmph = gps.speed.isValid() ? gps.speed.kmph() : 0.0;
-  bool gpsFix = gps.location.isValid();
+  // TinyGPS++ never clears location.isValid() after fix loss (verified in
+  // 1.0.3 source), so freshness comes from age(): no update for 3 s = no fix.
+  bool gpsFix = gps.location.isValid() && gps.location.age() < GPS_FIX_MAX_AGE_MS;
+  long fixAgeMs = gps.location.isValid() ? (long)min(gps.location.age(), (uint32_t)999999) : -1;
+  double lat = gpsFix ? gps.location.lat() : 0.0;
+  double lng = gpsFix ? gps.location.lng() : 0.0;
+  float speedKmph = gpsFix && gps.speed.isValid() ? gps.speed.kmph() : 0.0;
+  uint32_t gpsUtc = gps.time.isValid() ? gps.time.value() : 0; // HHMMSScc
 
   sensors_event_t accel, gyroEvt, temp;
   mpu.getEvent(&accel, &gyroEvt, &temp);
@@ -251,6 +258,9 @@ void trySendPacket() {
   float ay = accel.acceleration.y - accelOffsetY;
   float az = accel.acceleration.z - accelOffsetZ;
 
+  // Accelerometer-only tilt: boat acceleration/wave motion contaminates it, and
+  // the gyro offsets from calibrateMPU() are not used (no sensor fusion yet).
+  // seaCondition is a tilt threshold, not a sea-state measurement.
   float roll  = atan2(ay, az) * 180.0 / PI;
   float pitch = atan2(-ax, sqrt(ay * ay + az * az)) * 180.0 / PI;
 
@@ -264,7 +274,13 @@ void trySendPacket() {
   packet += String(roll, 1) + ",";
   packet += String(pitch, 1) + ",";
   packet += seaCondition + ",";
-  packet += sosId ? "1" : "0";
+  packet += sosId ? "1," : "0,";
+  // Fields 10-13 appended; fields 1-9 keep their order for old parsers.
+  packet += String(seq++) + ",";
+  packet += String(fixAgeMs) + ",";
+  packet += String(sosId) + ",";
+  packet += String(gpsUtc);
+  if (packet.length() > LORA_MAX_PAYLOAD) Serial.println("WARNING: packet exceeds LORA_MAX_PAYLOAD, airtime budget invalid");
 
   LoRa.print(packet);
   LoRa.endPacket(true);
