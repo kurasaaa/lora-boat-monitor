@@ -1,54 +1,183 @@
-"""Payload parser self-check. Run from anywhere: python test_backend.py
-Uses a throwaway SQLite DB in a temp dir; never touches boat_log.db."""
+"""Backend self-checks. Run from anywhere: python test_backend.py
+Each test uses a throwaway SQLite DB in a temp dir; never touches boat_log.db.
+A "backend restart" is simulated by reloading the module on the same DB file."""
+import importlib
 import os
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.chdir(tempfile.mkdtemp())  # backend opens boat_log.db relative to cwd at import
 import backend
 
-backend.init_db()
-client = backend.app.test_client()
+webhook_calls = []
 
 
-def post(raw):
-    client.post("/data", json={"raw": raw, "rssi": -80})
-    return dict(backend.latest_data)
+def start_backend(fresh_db=True):
+    """(Re)load backend.py; fresh_db=False keeps the DB file = restart."""
+    global backend
+    backend.db_conn.close()
+    if fresh_db:
+        os.chdir(tempfile.mkdtemp())
+    backend = importlib.reload(backend)
+    backend.init_db()
+    backend.webhook_default = backend.SOS_WEBHOOK_ENABLED  # as configured, before the override
+    # Webhook on, but captured instead of sent.
+    backend.SOS_WEBHOOK_ENABLED = True
+    backend.SOS_WEBHOOK_URL = "http://webhook.invalid/test"
+    backend.requests.post = lambda url, **kw: webhook_calls.append(kw["json"])
+    return backend.app.test_client()
 
 
-def sos_events():
-    return len(client.get("/sos_log").get_json())
+def pkt(sos=0, seq=0, sos_id=0, boot_id=None, gps_utc=12345678):
+    raw = f"B1,1,14.100000,121.600000,0.0,1.0,2.0,calm,{sos},{seq},120,{sos_id},{gps_utc}"
+    return raw if boot_id is None else f"{raw},{boot_id}"
 
 
-# Old 9-field packets still parse; new fields are None.
-d = post("B1,1,14.123456,121.654321,3.2,1.0,2.0,calm,0")
-assert d["lat"] == 14.123456 and d["seq"] is None and d["sos_id"] is None, d
+def post(client, raw, **gateway_fields):
+    return client.post("/data", json={"raw": raw, "rssi": -80, **gateway_fields}).get_json()
 
-# 13-field packet.
-d = post("B1,0,0.000000,0.000000,0.0,1.0,2.0,calm,0,7,-1,0,0")
-assert d["seq"] == 7 and d["fix_age_ms"] == -1 and not d["gps_fix"], d
 
-# Same sosId repeated = one event; a new sosId = a second event.
-post("B1,1,14.1,121.6,0.0,1.0,2.0,calm,1,8,120,305419897,12345678")
-post("B1,1,14.1,121.6,0.0,1.0,2.0,calm,1,9,130,305419897,12345778")
-assert sos_events() == 1
-post("B1,1,14.1,121.6,0.0,1.0,2.0,calm,0,10,140,0,12345878")
-post("B1,1,14.1,121.6,0.0,1.0,2.0,calm,1,11,150,305419898,12345978")
-assert sos_events() == 2
+def sos_rows(client):
+    return client.get("/sos_log").get_json()
 
-# Malformed / wrong field count are skipped without changing state.
-post("B1,1,x,121.6,0.0,1.0,2.0,calm,1,12,150,305419898,12346078")
-post("B1,1,2")
-assert backend.latest_data["seq"] == 11
 
-rows = client.get("/history").get_json()
-assert [r["seq"] for r in rows][:2] == [11, 10], rows[:2]
-assert rows[0]["queued"] is None and rows[0]["rx_ms"] is None  # old gateway JSON
+def test_parser_formats():
+    c = start_backend()
+    post(c, "B1,1,14.123456,121.654321,3.2,1.0,2.0,calm,0")  # legacy 9-field
+    d = dict(backend.latest_data)
+    assert d["lat"] == 14.123456 and d["seq"] is None and d["boot_id"] is None, d
+    post(c, "B1,0,0.000000,0.000000,0.0,1.0,2.0,calm,0,7,-1,0,0")  # 13-field
+    assert backend.latest_data["seq"] == 7 and backend.latest_data["fix_age_ms"] == -1
+    post(c, pkt(seq=8, boot_id=4000000000))  # 14-field, uint32 bootId
+    assert backend.latest_data["boot_id"] == 4000000000
+    # Malformed / wrong field count change nothing.
+    post(c, "B1,1,x,121.6,0.0,1.0,2.0,calm,1,12,150,305419898,12346078,1")
+    post(c, "B1,1,2")
+    assert backend.latest_data["seq"] == 8
+    assert len(c.get("/history").get_json()) == 3
 
-# Gateway fields from the hardened gateway.
-client.post("/data", json={"raw": "B1,1,14.1,121.6,0.0,1.0,2.0,calm,0,13,150,0,12346178",
-                           "rssi": -90, "rx_ms": 123456, "queued": True})
-row = client.get("/history?limit=1").get_json()[0]
-assert row["seq"] == 13 and row["rx_ms"] == 123456 and row["queued"] == 1, row
-print("backend parser self-check OK")
+
+def test_ack_flow():
+    c = start_backend()
+    webhook_calls.clear()
+    assert c.get("/latest").get_json()["sos"] is False  # nothing received yet
+    post(c, pkt(sos=1, seq=1, sos_id=77, boot_id=1))
+    post(c, pkt(sos=1, seq=2, sos_id=77, boot_id=1))  # repeat, same event
+    post(c, pkt(sos=0, seq=3, sos_id=0, boot_id=1))   # boat window ended
+    latest = c.get("/latest").get_json()
+    assert latest["sos"] is True and latest["packet_sos"] is False, latest
+    ev = latest["active_sos"]
+    assert ev["sos_id"] == 77 and ev["received_ts"] and ev["stored_ts"], ev
+    assert ev["displayed_ts"] is None and ev["ack_ts"] is None
+    assert len(sos_rows(c)) == 1 and len(webhook_calls) == 1
+
+    # Displayed -> acknowledged, with input validation.
+    assert c.post("/sos/displayed", json={"id": ev["id"]}).get_json()["displayed_ts"]
+    assert c.post("/sos/ack", json={}).status_code == 400
+    assert c.post("/sos/ack", json={"id": "1"}).status_code == 400
+    assert c.post("/sos/ack", json={"id": True}).status_code == 400
+    assert c.post("/sos/ack", json={"id": 999}).status_code == 404
+    acked = c.post("/sos/ack", json={"id": ev["id"]}).get_json()
+    assert acked["ack_ts"] and acked["displayed_ts"], acked
+    first_ack = acked["ack_ts"]
+    assert c.post("/sos/ack", json={"id": ev["id"]}).get_json()["ack_ts"] == first_ack  # kept once
+    latest = c.get("/latest").get_json()
+    assert latest["sos"] is False and latest["active_sos"] is None
+
+    # More repeats of the acked sosId do not re-open it.
+    post(c, pkt(sos=1, seq=4, sos_id=77, boot_id=1))
+    assert c.get("/latest").get_json()["sos"] is False and len(sos_rows(c)) == 1
+
+    # A new sosId is a new active event.
+    post(c, pkt(sos=1, seq=5, sos_id=78, boot_id=1))
+    latest = c.get("/latest").get_json()
+    assert latest["sos"] is True and latest["active_sos"]["sos_id"] == 78
+    assert len(webhook_calls) == 2
+
+
+def test_restart_mid_window():
+    c = start_backend()
+    webhook_calls.clear()
+    post(c, pkt(sos=1, seq=1, sos_id=500, boot_id=9))
+    assert len(sos_rows(c)) == 1 and len(webhook_calls) == 1
+
+    c = start_backend(fresh_db=False)  # backend restarts; boat keeps repeating
+    post(c, pkt(sos=1, seq=2, sos_id=500, boot_id=9))
+    post(c, pkt(sos=1, seq=3, sos_id=500, boot_id=9))
+    assert len(sos_rows(c)) == 1, sos_rows(c)
+    assert len(webhook_calls) == 1, webhook_calls
+    # The latch survives the restart.
+    assert c.get("/latest").get_json()["active_sos"]["sos_id"] == 500
+    # And a duplicate packet re-sent across the restart is still deduped.
+    assert post(c, pkt(sos=1, seq=3, sos_id=500, boot_id=9))["status"] == "duplicate"
+
+
+def test_reboot_seq_reset_no_false_dedupe():
+    c = start_backend()
+    for boot in (111, 222):  # boat reboots: seq restarts at 0 with a new bootId
+        for seq in range(3):
+            assert post(c, pkt(seq=seq, boot_id=boot))["status"] == "ok"
+    assert len(c.get("/history").get_json()) == 6
+    # A real duplicate (gateway re-send) is dropped and does not touch state.
+    backend.latest_data["seq"] = None
+    assert post(c, pkt(seq=1, boot_id=111))["status"] == "duplicate"
+    assert backend.latest_data["seq"] is None
+    assert len(c.get("/history").get_json()) == 6
+    # Without bootId (older firmware) nothing is deduped.
+    post(c, pkt(seq=5))
+    post(c, pkt(seq=5))
+    assert len(c.get("/history").get_json()) == 8
+
+
+def test_queued_packet_timestamps():
+    c = start_backend()
+    before = time.time()
+    post(c, pkt(seq=1, boot_id=5), rx_ms=1000, queued=True, age_ms=7000)
+    row = c.get("/history?limit=1").get_json()[0]
+    assert abs((row["arrival_ts"] - row["ts"]) - 7.0) < 1e-6, row
+    assert row["arrival_ts"] >= before and row["age_ms"] == 7000 and row["queued"] == 1
+    # A live packet then an older drained one: "last heard" never goes backwards.
+    post(c, pkt(seq=3, boot_id=5), age_ms=0)
+    live_seen = backend.last_seen_time
+    post(c, pkt(seq=2, boot_id=5), queued=True, age_ms=5000)
+    assert backend.last_seen_time == live_seen
+    # Implausible age_ms is ignored: ts == arrival.
+    for i, bad in enumerate(("7000", -5, True, 10 ** 12)):
+        assert post(c, pkt(seq=10 + i, boot_id=6), age_ms=bad)["status"] == "ok"
+        row = c.get("/history?limit=50").get_json()
+        newest = max(row, key=lambda r: r["arrival_ts"])
+        assert newest["age_ms"] is None and newest["ts"] == newest["arrival_ts"], (bad, newest)
+    # Old gateway JSON without age_ms: ts == arrival.
+    post(c, pkt(seq=20, boot_id=6))
+    newest = max(c.get("/history?limit=50").get_json(), key=lambda r: r["arrival_ts"])
+    assert newest["ts"] == newest["arrival_ts"] and newest["rx_ms"] is None
+    # SOS event time comes from the corrected ts, received_ts from arrival.
+    post(c, pkt(sos=1, seq=21, sos_id=42, boot_id=6), queued=True, age_ms=4000)
+    ev = sos_rows(c)[0]
+    assert abs((ev["received_ts"] - ev["ts"]) - 4.0) < 1e-6, ev
+
+
+def test_webhook_disabled_by_default():
+    c = start_backend()
+    webhook_calls.clear()
+    assert "SOS_WEBHOOK_ENABLED" not in os.environ, "run tests without SOS_WEBHOOK_ENABLED"
+    assert backend.webhook_default is False, "webhook must default to off"
+    backend.SOS_WEBHOOK_ENABLED = backend.webhook_default
+    post(c, pkt(sos=1, seq=1, sos_id=9, boot_id=1))
+    assert len(sos_rows(c)) == 1 and webhook_calls == []
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    failed = 0
+    for t in tests:
+        try:
+            t()
+            print(f"PASS {t.__name__}")
+        except AssertionError as e:
+            failed += 1
+            print(f"FAIL {t.__name__}: {e!r}")
+    print(f"{len(tests) - failed}/{len(tests)} passed")
+    sys.exit(1 if failed else 0)
