@@ -1,5 +1,7 @@
 # LoRa Boat Monitor
 
+**Presenting or setting up, and not a programmer? Read [`STUDENT_GUIDE.md`](STUDENT_GUIDE.md).**
+
 ESP32 boat unit → LoRa (433 MHz) → ESP32 gateway → Wi-Fi → Flask backend (`backend.py`) → dashboard (`templates/dashboard.html`).
 
 Verification status of every feature is tracked in `TEST_PLAN.md`. Firmware is **compile-only** verified until bench results are recorded there. Backend logic is verified by host tests (`python test_backend.py`, `python test_route.py`).
