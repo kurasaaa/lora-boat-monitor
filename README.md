@@ -138,6 +138,9 @@ Boat values marked **PLACEHOLDER** are starting points that still need to be jus
 | `DRAIN_PER_LOOP` | 1 |
 | `BACKOFF_MS` | 1/2/5/10 s |
 | `QUEUE_CAP` | 32 packets (RAM, lost on power loss) |
+| `WIFI_RETRY_MS` | 30 s (paused while a phone is on the setup hotspot) |
+| `WIFI_LOST_PORTAL_MS` | 60 s without Wi-Fi, then the `Gateway-Setup` hotspot opens (non-blocking, closes when Wi-Fi is back) |
+| `PORTAL_SAVE_CONNECT_S` | 3 s (blocking connect on hotspot save, under the RX symbol timeout) |
 
 ### Backend (environment variables / route.json)
 

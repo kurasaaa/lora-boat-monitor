@@ -68,6 +68,18 @@ unsigned long backoffMs = 0;
 
 const unsigned long WIFI_RETRY_MS = 30000;
 unsigned long lastWifiRetry = 0;
+
+// "Gateway-Setup" hotspot (password GATEWAY_AP_PASSWORD from secrets.h). It
+// opens by itself whenever Wi-Fi is missing: at boot if the saved Wi-Fi fails,
+// and while running after Wi-Fi has been gone this long. It is non-blocking:
+// LoRa keeps receiving and queuing while it is open, and it closes once Wi-Fi
+// works again. Connect a phone to it to pick a new Wi-Fi network.
+const char *SETUP_AP_NAME = "Gateway-Setup";
+const unsigned long WIFI_LOST_PORTAL_MS = 60000;
+// Saving Wi-Fi in the hotspot blocks loop() while it connects: keep it under
+// the RX symbol timeout (~4.19 s @ SF9); the connect continues in the background.
+const int PORTAL_SAVE_CONNECT_S = 3;
+unsigned long wifiLostSince = 0;  // 0 = Wi-Fi up
 const unsigned long STATUS_INTERVAL_MS = 10000;
 unsigned long lastStatus = 0;
 
@@ -116,12 +128,21 @@ void setup() {
   Serial.println("LoRa init OK, listening...");
   printRadioConfig();
 
-  // Setup hotspot (password from secrets.h) only if saved WiFi fails; gives
-  // up after 180 s so LoRa reception continues and WiFi is retried in loop().
-  // If WiFi was never configured, reboot the gateway to reopen the portal.
-  wm.setConfigPortalTimeout(180);
-  if (!wm.autoConnect("Gateway-Setup", GATEWAY_AP_PASSWORD)) {
-    Serial.println("WiFi not connected after portal timeout; receiving LoRa, retrying WiFi");
+  // Wi-Fi: try the saved network (10 s, boot only). If it fails, the setup
+  // hotspot opens and setup() returns at once, so LoRa reception starts.
+  wm.setConfigPortalBlocking(false);
+  wm.setConfigPortalTimeout(0);  // stays open until Wi-Fi works; never blocks
+  wm.setConnectTimeout(10);
+  wm.setSaveConnectTimeout(PORTAL_SAVE_CONNECT_S);
+#ifdef WIFI_SSID
+  // Optional first-boot default from secrets.h. Used only while no Wi-Fi is
+  // saved yet, so a network chosen later in the hotspot is not overwritten.
+  WiFi.mode(WIFI_STA);
+  if (wm.getWiFiSSID(true) == "") wm.preloadWiFi(WIFI_SSID, WIFI_PASS);
+#endif
+  if (!wm.autoConnect(SETUP_AP_NAME, GATEWAY_AP_PASSWORD)) {
+    Serial.printf("WiFi not connected: setup hotspot \"%s\" is open (receiving LoRa meanwhile)\n",
+                  SETUP_AP_NAME);
   }
   maintainWifi();
 }
@@ -236,9 +257,17 @@ bool probeBackend() {
 }
 
 void maintainWifi() {
+  if (wm.getConfigPortalActive()) wm.process();  // serve the hotspot's web page
+
   if (WiFi.status() == WL_CONNECTED) {
+    wifiLostSince = 0;
+    if (wm.getConfigPortalActive()) {
+      wm.stopConfigPortal();
+      Serial.println("WiFi back: setup hotspot closed");
+    }
     if (!mdnsStarted) {
       Serial.println("WiFi connected: " + WiFi.localIP().toString());
+      WiFi.setSleep(false);  // modem sleep adds latency to every POST
       mdnsStarted = true;
       if (!MDNS.begin("gateway1")) {
         Serial.println("mDNS setup failed");
@@ -252,11 +281,21 @@ void maintainWifi() {
     mdnsStarted = false;
     backendResolved = false;
   }
+  if (wifiLostSince == 0) wifiLostSince = millis() | 1;
+
+  if (!wm.getConfigPortalActive() && millis() - wifiLostSince >= WIFI_LOST_PORTAL_MS) {
+    Serial.printf("WiFi lost for %lu s: opening setup hotspot \"%s\"\n",
+                  WIFI_LOST_PORTAL_MS / 1000, SETUP_AP_NAME);
+    wm.startConfigPortal(SETUP_AP_NAME, GATEWAY_AP_PASSWORD);
+  }
+
   if (millis() - lastWifiRetry < WIFI_RETRY_MS) return;
+  // A retry scans channels and would drop a phone that is using the hotspot.
+  if (wm.getConfigPortalActive() && WiFi.softAPgetStationNum() > 0) return;
   lastWifiRetry = millis();
   Serial.println("WiFi down, retrying with saved credentials");
-  WiFi.mode(WIFI_STA);
-  WiFi.begin();  // non-blocking; uses credentials saved by WiFiManager
+  if (!wm.getConfigPortalActive()) WiFi.mode(WIFI_STA);  // WIFI_STA would kill the hotspot
+  WiFi.begin();  // non-blocking; uses the saved credentials
 }
 
 bool resolveBackend() {
