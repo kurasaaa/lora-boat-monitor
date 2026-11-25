@@ -46,6 +46,7 @@
   @media(max-width:520px){.stat-grid{grid-template-columns:1fr;}}
   .card{background:linear-gradient(180deg,var(--panel),var(--panel-2));border:1px solid var(--border);border-radius:14px;padding:16px 18px;box-shadow:var(--shadow);position:relative;overflow:hidden;transition:border-color .3s ease, box-shadow .3s ease;}
   .card .label{color:var(--muted);font-size:12.5px;display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;}
+  .boat-select{font-family:'JetBrains Mono',monospace;font-size:13px;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 10px;}
   .card .value{font-family:'Rajdhani',sans-serif;font-weight:700;font-size:26px;}
   .mono{font-family:'JetBrains Mono',monospace;font-weight:600;}
   .card.warn .value{color:var(--amber);}
@@ -86,7 +87,7 @@
   .boat-dot.sos{background:var(--red);}
   @keyframes boatPulse{0%{box-shadow:0 0 0 0 rgba(34,211,238,0.5);}70%{box-shadow:0 0 0 12px rgba(34,211,238,0);}100%{box-shadow:0 0 0 0 rgba(34,211,238,0);}}
   .leaflet-container{background:#0a1119 !important;font-family:'Inter',sans-serif;}
-  .emergency-overlay{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 50% 40%, rgba(120,0,10,0.55), rgba(4,0,1,0.92));backdrop-filter:blur(3px);animation:fadeIn .25s ease;}
+  .emergency-overlay{position:fixed;inset:0;z-index:2000;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 50% 40%, rgba(120,0,10,0.55), rgba(4,0,1,0.92));backdrop-filter:blur(3px);animation:fadeIn .25s ease;}
   .emergency-overlay.hidden{display:none;}
   @keyframes fadeIn{from{opacity:0;}to{opacity:1;}}
   .emergency-content{text-align:center;color:#fff;padding:40px 36px;border-radius:22px;border:1px solid rgba(255,255,255,0.15);background:rgba(20,4,6,0.55);max-width:440px;width:92%;box-shadow:0 20px 60px rgba(0,0,0,0.6);}
@@ -112,6 +113,9 @@
         <p class="sub">Boat <b id="boatId" class="mono">--</b> — updated <span id="clock" class="mono"></span><span class="live-badge" id="liveBadge">LIVE</span></p>
       </div>
     </div>
+    <label class="sub" for="boatSelect">View boat
+      <select id="boatSelect" class="boat-select"><option value="">Waiting for boats…</option></select>
+    </label>
   </div>
 
   <div class="demo-banner" id="demoBanner">
@@ -146,6 +150,7 @@
       <div class="bars" id="signalBars">
         <span></span><span></span><span></span><span></span><span></span>
       </div>
+      <div class="label" id="signalVia" style="margin-top:8px">--</div>
     </div>
 
     <div class="card good" id="cardSea">
@@ -161,6 +166,11 @@
     <div class="card" id="cardWeather">
       <div class="label">Regional Weather <span>🌬</span></div>
       <div class="value mono"><span id="windValue">--</span> km/h wind</div>
+    </div>
+
+    <div class="card" id="cardWater" style="display:none">
+      <div class="label">Water Ingress <span>💧</span></div>
+      <div class="value" id="waterValue">--</div>
     </div>
 
     <div class="card" id="cardLat">
@@ -223,8 +233,10 @@
     lat:null, lng:null, speed_kmph:0, roll:0, pitch:0,
     sea_condition:'--', sos:false, rssi:null, trail:[],
     overdue_status:'no_data', weather:null,
-    active_sos:null, active_sos_count:0
+    active_sos:null, active_sos_count:0,
+    has_gps:true, has_imu:true, water:null
   };
+  let selectedBoat = '';  // boat shown in the cards/map; SOS overlay covers all boats
   // sos_events.id of the alert on screen. The overlay follows the backend latch
   // (active_sos) and only goes away after an operator ack, never on the boat's sos=0.
   let shownSosId = null, failCount = 0;
@@ -251,8 +263,8 @@
   document.getElementById('clock').textContent = nowClock();
 
   const map = L.map('map', { zoomControl:true, attributionControl:true }).setView(FALLBACK_CENTER, 14);
-  L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-    subdomains:'abcd', maxZoom:19, attribution:'&copy; OpenStreetMap contributors &copy; CARTO'
+  L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}', {
+    maxZoom:16, attribution:'Tiles &copy; Esri &mdash; Esri, DeLorme, NAVTEQ'
   }).addTo(map);
 
   const boatIcon = L.divIcon({ className:'', html:'<div class="boat-dot" id="boatDot"></div>', iconSize:[16,16], iconAnchor:[8,8] });
@@ -340,6 +352,8 @@
     else if(r > -125){ level=2; color='#ffb224'; }
     else { level=1; color='#ff3b4e'; }
     bars.forEach((b,i)=>{ b.style.background = (i < level) ? color : '#1a2530'; });
+    document.getElementById('signalVia').textContent =
+      r===null ? '--' : state.via ? 'Relayed via ' + state.via + ' (relay→gateway signal)' : 'Direct from boat';
   }
 
   function renderLatLon(){
@@ -363,9 +377,43 @@
     document.getElementById('boatId').textContent = state.boat_id || '--';
   }
 
+  function show(id, on){ document.getElementById(id).style.display = on ? '' : 'none'; }
+  function renderSensors(){
+    ['cardSea','cardRoll','cardPitch'].forEach(id => show(id, state.has_imu));
+    ['cardSpeed','cardLat','cardLon','cardWeather'].forEach(id => show(id, state.has_gps));
+    show('cardWater', state.water !== null);
+    if(state.water !== null){
+      const wet = state.water === 1;
+      document.getElementById('waterValue').textContent = wet ? 'WATER DETECTED' : 'Dry';
+      document.getElementById('cardWater').className = 'card ' + (wet ? 'alert' : 'good');
+    }
+    if(!state.has_gps) document.getElementById('fixValue').textContent = 'No GPS data';
+  }
+
+  function renderBoatList(boats){
+    const sel = document.getElementById('boatSelect');
+    if(!boats || !boats.length) return;
+    if(!selectedBoat) selectedBoat = boats[0];
+    const want = boats.join(',');
+    if(sel.dataset.boats !== want){
+      sel.dataset.boats = want;
+      sel.innerHTML = '';
+      boats.forEach(b => sel.add(new Option('Boat ' + b, b)));
+    }
+    sel.value = selectedBoat;
+  }
+
+  document.getElementById('boatSelect').addEventListener('change', function(){
+    selectedBoat = this.value;
+    state.trail = []; trailLine.setLatLngs([]); mapCentered = false;
+    addLog(`Viewing Boat ${selectedBoat}`, 'info');
+    poll();
+  });
+
   function renderAll(){
     renderFix(); renderSpeed(); renderStatus(); renderSea(); renderWeather();
     renderSignal(); renderLatLon(); renderRollPitch(); renderHeader();
+    renderSensors();
     updateMap();
   }
 
@@ -484,10 +532,12 @@
 
   async function poll(){
     try{
-      const res = await fetch(backendUrl, { cache:'no-store' });
+      const url = selectedBoat ? `${backendUrl}?boat=${encodeURIComponent(selectedBoat)}` : backendUrl;
+      const res = await fetch(url, { cache:'no-store' });
       if(!res.ok) throw new Error('bad status');
       const data = await res.json();
-      if(!data || Object.keys(data).length === 0){
+      renderBoatList(data && data.boats);
+      if(!data || !data.boat_id){
         setConn(true);
         document.getElementById('mapStatus').textContent = 'Connected — waiting for first packet…';
         return;
@@ -505,8 +555,12 @@
       state.active_sos = data.active_sos ?? null;
       state.active_sos_count = data.active_sos_count ?? 0;
       state.rssi = (data.rssi === undefined) ? null : data.rssi;
+      state.via = data.via ?? null;
       state.overdue_status = data.overdue_status ?? 'no_data';
       state.weather = data.weather ?? null;
+      state.has_imu = data.sea_condition !== 'imu_fail';
+      state.has_gps = data.fix_age_ms !== -1;
+      state.water = data.water ?? null;
       renderAll();
       handleSosState();
     } catch(err){

@@ -66,7 +66,7 @@ Comma-separated ASCII, one LoRa packet. Fields are only ever **appended**. Older
 
 Worst-case length is 115 B (`LORA_MAX_PAYLOAD = 116`). Max airtime at SF9 / 125 kHz / CR4/5 is **615 ms**, against `SEND_INTERVAL` 2000 ms and `SOS_REPEAT_MS` 3000 ms. A `static_assert` enforces airtime × 2 < interval. Worst-case duty cycle is 30.8 % normal and 20.5 % during the SOS window. Check this against NTC rules.
 
-Gateway JSON to `/data`: `{"raw": "<payload>", "rssi": n, "rx_ms": n, "age_ms": n, "queued": bool}`.
+Gateway JSON to `/data`: `{"raw": "<payload>", "rssi": n, "rx_ms": n, "age_ms": n, "queued": bool, "via": "<relay id or empty>"}`. A relay re-sends a boat packet as `R1|<payload>`; the gateway strips the prefix into `via`, and then `rssi` is relay→gateway.
 
 ## Config constants
 

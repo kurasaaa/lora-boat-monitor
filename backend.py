@@ -6,12 +6,17 @@ import sqlite3
 import math
 import threading
 import os
+import sys
 import requests
 
 import route
 
+# Windows consoles choke on some characters in packet prints; never crash on a print.
+sys.stdout.reconfigure(errors="backslashreplace")
+
 app = Flask(__name__)
 latest_data = {}
+latest_by_boat = {}  # newest packet per boat_id, for the dashboard boat selector
 
 last_seen_time = None
 trip_start_time = None
@@ -90,7 +95,7 @@ VALID_FIELD_COUNTS = (LEGACY_FIELDS, 13, 14, 16, 17, 18)
 # packets table columns, in insert order (also returned by /history).
 PACKET_COLUMNS = ["ts", "boat_id", "gps_fix", "lat", "lng", "speed_kmph", "roll", "pitch",
                   "sea_condition", "sos", "rssi"] + [name for name, _ in APPENDED_FIELDS] + \
-                 ["rx_ms", "queued", "arrival_ts", "age_ms"]
+                 ["rx_ms", "queued", "arrival_ts", "age_ms", "via"]
 
 # Sanity bound on the gateway's age_ms (/data is unauthenticated on the LAN).
 MAX_GATEWAY_AGE_MS = 24 * 3600 * 1000
@@ -133,6 +138,7 @@ def init_db():
                 ("packets", "arrival_ts", "REAL"), ("packets", "age_ms", "INTEGER"),
                 ("packets", "batt_v", "REAL"), ("packets", "batt_low", "INTEGER"),
                 ("packets", "sos_type", "INTEGER"), ("packets", "water", "INTEGER"),
+                ("packets", "via", "TEXT"),
                 ("sos_events", "sos_id", "INTEGER"), ("sos_events", "sos_type", "INTEGER"),
                 ("sos_events", "boot_id", "INTEGER"),
                 ("sos_events", "received_ts", "REAL"), ("sos_events", "stored_ts", "REAL"),
@@ -225,12 +231,18 @@ def receive_data():
     global last_seen_time, trip_start_time, last_sos_state
 
     arrival_ts = time.time()
-    payload = request.get_json(silent=True) or {}
-    raw = payload.get("raw", "")
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        payload = {}
+    raw = payload.get("raw")
+    if not isinstance(raw, str):
+        raw = ""
     rssi = payload.get("rssi")
     # From the gateway: its millis() at radio receive, whether the packet
     # waited in its RAM queue, and how long it spent there (age_ms, measured
     # at POST time). Absent from old gateways.
+    if not (isinstance(rssi, (int, float)) and not isinstance(rssi, bool) and math.isfinite(rssi)):
+        rssi = None
     rx_ms = payload.get("rx_ms")
     if not (isinstance(rx_ms, int) and not isinstance(rx_ms, bool)):
         rx_ms = None
@@ -240,6 +252,12 @@ def receive_data():
                                    and 0 <= age_ms <= MAX_GATEWAY_AGE_MS):
         print("Ignoring implausible age_ms:", age_ms)
         age_ms = None
+
+    # Relay name when the packet came through a relay ESP32 (then rssi is
+    # relay->gateway, not boat->gateway). Absent/empty when heard directly.
+    via = payload.get("via")
+    if not (isinstance(via, str) and 0 < len(via) <= 8 and via.isascii() and via.isalnum()):
+        via = None
 
     parts = raw.split(",")
     if len(parts) not in VALID_FIELD_COUNTS:
@@ -262,6 +280,7 @@ def receive_data():
             "rssi": rssi,
             "rx_ms": rx_ms,
             "queued": queued,
+            "via": via,
         }
         for i, (name, parse) in enumerate(APPENDED_FIELDS, start=LEGACY_FIELDS):
             packet[name] = parse(parts[i]) if i < len(parts) else None
@@ -283,13 +302,19 @@ def receive_data():
         print("Duplicate packet, skipping:", raw)
         return jsonify({"status": "duplicate"})
 
-    # max(): a drained, older queued packet must not move "last heard" backwards.
+    # A drained, older queued packet must not move "last heard" or the
+    # "latest" view backwards.
+    is_newest = packet["ts"] >= (last_seen_time or 0)
     last_seen_time = max(last_seen_time or 0, packet["ts"])
     if trip_start_time is None and packet["speed_kmph"] > 1.0:
         trip_start_time = packet["ts"]
 
-    latest_data.update(packet)
-    print("Updated:", latest_data)
+    if is_newest:
+        latest_data.update(packet)
+    prev = latest_by_boat.get(packet["boat_id"])
+    if prev is None or packet["ts"] >= prev["ts"]:
+        latest_by_boat[packet["boat_id"]] = dict(packet)
+    print("Updated:" if is_newest else "Stored older queued packet:", packet)
 
     # One event per SOS: by sosId when the boat sends one (the boat repeats
     # sos=1 for its window with the same ID), else on the legacy false -> true edge.
@@ -311,20 +336,24 @@ def receive_data():
 
 @app.route("/latest", methods=["GET"])
 def get_latest():
-    response = dict(latest_data)
-    response["overdue_status"] = compute_status()
+    # ?boat=B2 shows one boat; without it, the newest packet from any boat.
+    boat = request.args.get("boat")
+    src = latest_by_boat.get(boat, {}) if boat else latest_data
+    response = dict(src)
+    response["boats"] = sorted(latest_by_boat)
+    response["overdue_status"] = compute_status(src.get("last_seen") if boat else last_seen_time)
     # sos comes from the operator latch, not the newest packet; packet_sos is
     # what the boat is currently sending.
     active = active_sos_events()
-    response["packet_sos"] = latest_data.get("sos", False)
+    response["packet_sos"] = src.get("sos", False)
     response["sos"] = bool(active)
     response["active_sos"] = active[0] if active else None
     response["active_sos_count"] = len(active)
-    response["route"] = (None if route_monitor is None or "boat_id" not in latest_data
-                         else route_monitor.status(latest_data["boat_id"]))
+    response["route"] = (None if route_monitor is None or "boat_id" not in src
+                         else route_monitor.status(src["boat_id"]))
 
-    if latest_data.get("gps_fix"):
-        response["weather"] = get_weather_cached(latest_data["lat"], latest_data["lng"])
+    if src.get("gps_fix"):
+        response["weather"] = get_weather_cached(src["lat"], src["lng"])
     else:
         response["weather"] = None
 
@@ -338,7 +367,7 @@ def get_history():
     time, etc). Query params: limit (default 200, max 2000).
     """
     try:
-        limit = min(int(request.args.get("limit", 200)), 2000)
+        limit = max(0, min(int(request.args.get("limit", 200)), 2000))
     except ValueError:
         limit = 200
 
@@ -372,7 +401,8 @@ def active_sos_events():
 
 def mark_sos_event(column):
     """Set displayed_ts / ack_ts once for the event id in the JSON body."""
-    event_id = (request.get_json(silent=True) or {}).get("id")
+    body = request.get_json(silent=True)
+    event_id = body.get("id") if isinstance(body, dict) else None
     if not isinstance(event_id, int) or isinstance(event_id, bool):
         abort(400, 'body must be {"id": <sos event id>}')
     with db_lock:
@@ -471,13 +501,13 @@ def notify_sos_webhook(data):
         print("SOS webhook notify failed:", e)
 
 
-def compute_status():
+def compute_status(last_seen):
     now = time.time()
 
-    if last_seen_time is None:
+    if last_seen is None:
         return "no_data"
 
-    time_since_last_packet = now - last_seen_time
+    time_since_last_packet = now - last_seen
 
     if time_since_last_packet > NO_SIGNAL_TIMEOUT:
         return "lost_contact"

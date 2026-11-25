@@ -80,6 +80,7 @@ struct QueuedPacket {
   int rssi;
   unsigned long rxMs;  // gateway millis() at receive
   bool queued;
+  String via;
 };
 const int QUEUE_CAP = 32;
 QueuedPacket queueBuf[QUEUE_CAP];
@@ -97,8 +98,9 @@ void setup() {
 
   LoRa.setPins(LORA_SS, LORA_RST, LORA_DIO0);
   if (!LoRa.begin(LORA_FREQ)) {
-    Serial.println("LoRa init failed. Check wiring.");
-    while (1);
+    Serial.println("LoRa init failed. Check wiring. Rebooting in 5 s.");
+    delay(5000);
+    ESP.restart();
   }
   // Must come after begin(): begin() resets the chip to SF7 and sets 17 dBm.
   LoRa.setSpreadingFactor(LORA_SF);
@@ -153,10 +155,19 @@ void pollRadio() {
       return;
     }
   }
-  enqueue(received, rssi, rxMs);
+  // A relay ESP32 forwards boat packets as "R1|B1,...". Split off the relay
+  // name; the backend stores it as "via" and dedupes the direct copy.
+  String via = "";
+  int bar = received.indexOf('|');
+  if (bar > 0 && bar <= 8) {
+    via = received.substring(0, bar);
+    received = received.substring(bar + 1);
+    Serial.println("  (relayed via " + via + "; RSSI is relay->gateway)");
+  }
+  enqueue(received, rssi, rxMs, via);
 }
 
-void enqueue(const String &raw, int rssi, unsigned long rxMs) {
+void enqueue(const String &raw, int rssi, unsigned long rxMs, const String &via) {
   bool queued = qCount > 0 || backendDown || WiFi.status() != WL_CONNECTED;
   if (qCount == QUEUE_CAP) {
     qHead = (qHead + 1) % QUEUE_CAP;
@@ -164,7 +175,7 @@ void enqueue(const String &raw, int rssi, unsigned long rxMs) {
     droppedCount++;
     Serial.println("Queue full: dropped oldest packet");
   }
-  queueBuf[(qHead + qCount) % QUEUE_CAP] = {raw, rssi, rxMs, queued};
+  queueBuf[(qHead + qCount) % QUEUE_CAP] = {raw, rssi, rxMs, queued, via};
   qCount++;
 }
 
@@ -198,6 +209,7 @@ void drainQueue() {
       forwardedCount++;
     }
     queueBuf[qHead].raw = String();
+    queueBuf[qHead].via = String();
     qHead = (qHead + 1) % QUEUE_CAP;
     qCount--;
   }
@@ -273,8 +285,9 @@ int forwardToBackend(const QueuedPacket &p) {
 
   String json = "{\"raw\":\"" + p.raw + "\",\"rssi\":" + String(p.rssi) +
                 ",\"rx_ms\":" + String(p.rxMs) +
-                ",\"age_ms\":" + String(millis() - p.rxMs) +  // time spent in this gateway
-                ",\"queued\":" + (p.queued ? "true" : "false") + "}";
+                ",\"age_ms\":" + String(millis() - p.rxMs) +
+                ",\"queued\":" + (p.queued ? "true" : "false") +
+                ",\"via\":\"" + p.via + "\"}";
   int responseCode = http.POST(json);
 
   if (responseCode <= 0) {

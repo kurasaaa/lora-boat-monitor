@@ -207,6 +207,55 @@ def test_review_fixes():
     assert len(sos_rows(c)) == 3
 
 
+def test_hostile_input_no_500():
+    c = start_backend()
+    # Wrong JSON shapes/types must not 500: the gateway drops a packet on any >= 400.
+    for body in ([1, 2], {"raw": 5}, {"raw": None}, {"raw": ["a"]},
+                 {"raw": pkt(seq=1, boot_id=1), "rssi": {"a": 1}},
+                 {"raw": pkt(seq=2, boot_id=1), "rssi": [1]}):
+        assert c.post("/data", json=body).status_code == 200, body
+    assert [r["rssi"] for r in c.get("/history").get_json()] == [None, None]
+    assert c.post("/sos/ack", json=[1]).status_code == 400
+    # SQLite treats a negative LIMIT as unlimited.
+    assert len(c.get("/history?limit=-1").get_json()) == 0
+    # Non-ASCII boat id: SOS still logged (print used to raise on cp1252 consoles).
+    c.post("/data", json={"raw": "Ω☃" + pkt(sos=1, seq=3, sos_id=5, boot_id=1)[2:]})
+    assert len(sos_rows(c)) == 1
+    # A drained older packet is stored but does not overwrite the live position.
+    post(c, pkt(seq=10, boot_id=2).replace("14.100000", "10.000000"))
+    post(c, pkt(seq=9, boot_id=2).replace("14.100000", "9.000000"), queued=True, age_ms=20000)
+    assert backend.latest_data["lat"] == 10.0 and backend.latest_data["seq"] == 10
+
+
+def test_mesh_relay_path():
+    c = start_backend()
+    # Relayed copy arrives first and is stored with its path; the later direct
+    # copy of the same packet is a duplicate.
+    assert post(c, pkt(sos=1, seq=1, sos_id=7, boot_id=3), via="R1")["status"] == "ok"
+    assert post(c, pkt(sos=1, seq=1, sos_id=7, boot_id=3), via="")["status"] == "duplicate"
+    post(c, pkt(seq=2, boot_id=3), via="")
+    post(c, pkt(seq=3, boot_id=3))  # old gateway: no via field
+    post(c, pkt(seq=4, boot_id=3), via="R1;drop")  # junk -> treated as unknown/direct
+    assert [r["via"] for r in c.get("/history").get_json()] == [None, None, None, "R1"]
+    assert len(sos_rows(c)) == 1 and backend.latest_data["via"] is None
+
+
+def test_boat_selector():
+    c = start_backend()
+    post(c, pkt(seq=1, boot_id=1))
+    post(c, pkt(seq=1, boot_id=2).replace("B1,", "B2,", 1).replace("14.100000", "10.000000"))
+    assert c.get("/latest").get_json()["boat_id"] == "B2"  # newest from any boat
+    b1 = c.get("/latest?boat=B1").get_json()
+    assert b1["boat_id"] == "B1" and b1["lat"] == 14.1 and b1["boats"] == ["B1", "B2"]
+    assert c.get("/latest?boat=B2").get_json()["lat"] == 10.0
+    unknown = c.get("/latest?boat=B9").get_json()
+    assert "boat_id" not in unknown and unknown["overdue_status"] == "no_data"
+    # SOS from B2 still shows while B1 is selected.
+    post(c, pkt(sos=1, seq=2, sos_id=4, boot_id=2).replace("B1,", "B2,", 1))
+    b1 = c.get("/latest?boat=B1").get_json()
+    assert b1["sos"] and b1["active_sos"]["boat_id"] == "B2" and not b1["packet_sos"]
+
+
 def test_webhook_disabled_by_default():
     c = start_backend()
     webhook_calls.clear()

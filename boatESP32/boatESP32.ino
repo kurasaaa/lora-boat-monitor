@@ -21,6 +21,9 @@
 // 25   | Water probe drive           | probe build only; HIGH only while sampling
 // ===============================================
 
+// Unique name per boat (letters/digits, no commas). Give every boat a different one: B1, B2, ...
+#define BOAT_ID "B1"
+
 // ---- GPS setup ----
 TinyGPSPlus gps;
 HardwareSerial gpsSerial(2);
@@ -72,6 +75,7 @@ const float BATT_LOW_V = 6.8f;             // PLACEHOLDER — justify in study (
 const unsigned long BATT_SAMPLE_MS = 5000; // PLACEHOLDER — justify in study
 const int BATT_SAMPLES = 16;               // averaged per reading
 const int BATT_LOW_CONFIRM = 3;            // consecutive readings to set / clear battLow
+const float BATT_UNWIRED_MV = 300.0f;      // pin below this = divider not wired: report battV=-1, never "low"
 
 // Tilt (P2.2): complementary filter, gyro + accelerometer.
 constexpr float FILTER_ALPHA = 0.98f;      // PLACEHOLDER — justify in study (time constant ~0.5 s at 100 Hz)
@@ -357,8 +361,9 @@ void setup() {
   // LoRa
   LoRa.setPins(LORA_SS, LORA_RST, LORA_DIO0);
   if (!LoRa.begin(LORA_FREQ)) {
-    Serial.println("LoRa init failed. Check wiring.");
-    while (1);
+    Serial.println("LoRa init failed. Check wiring. Rebooting in 5 s.");
+    delay(5000);
+    ESP.restart();
   }
   // Must come after begin(): begin() resets the chip to SF7 and sets 17 dBm.
   LoRa.setSpreadingFactor(LORA_SF);
@@ -437,6 +442,13 @@ void updateBattery() {
   uint32_t sumMv = 0;
   for (int i = 0; i < BATT_SAMPLES; i++) sumMv += analogReadMilliVolts(BATT_PIN);
   float pinMv = (float)sumMv / BATT_SAMPLES;
+  if (pinMv < BATT_UNWIRED_MV) {
+    battV = -1.0f;
+    battLow = false;
+    battLowStreak = battOkStreak = 0;
+    Serial.printf("BATT pinMv=%.0f -> divider not connected, battV=-1\n", pinMv);
+    return;
+  }
   battV = pinMv * DIVIDER_RATIO / 1000.0f;
   Serial.printf("BATT pinMv=%.0f battV=%.2f\n", pinMv, battV);  // bench: compare with multimeter
 
@@ -705,7 +717,7 @@ void trySendPacket() {
   String seaCondition = !imuOk ? "imu_fail"
                       : (fabsf(roll) > SEA_ROUGH_DEG || fabsf(pitch) > SEA_ROUGH_DEG) ? "rough" : "calm";
 
-  String packet = "B1,";
+  String packet = BOAT_ID ",";
   packet += gpsFix ? "1," : "0,";
   packet += String(lat, 6) + ",";
   packet += String(lng, 6) + ",";
