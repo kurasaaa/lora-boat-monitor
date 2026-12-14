@@ -2,8 +2,6 @@
 
 A low-cost safety and tracking system for small boats. A boat unit (ESP32) sends GPS position, tilt, battery, water-ingress and SOS status over 433 MHz LoRa. A gateway (ESP32) forwards it over Wi-Fi to a Flask backend, and a web dashboard shows the fleet on a map with an SOS alarm. An optional relay unit extends range.
 
-Setup without programming: see [`SETUP_GUIDE.md`](SETUP_GUIDE.md). Test status of every feature: [`TEST_PLAN.md`](TEST_PLAN.md).
-
 ## Project Overview
 
 - **Boat unit** (`boatESP32/`): reads GPS and an MPU6050, filters tilt, watches battery and water, handles the SOS button, and transmits one ASCII packet every 2 s.
@@ -14,7 +12,7 @@ Setup without programming: see [`SETUP_GUIDE.md`](SETUP_GUIDE.md). Test status o
 
 ## Engineering Background
 
-_Not documented in the project files_ beyond the design notes below. The code and reports state these design goals: alarms must not be silenced by the boat itself (only an operator acknowledges), no single failure of the IMU, Wi-Fi or backend may stop the SOS path, and LoRa airtime is checked at compile time against the send interval. The phase reports (`PHASE1_REPORT.md`, `PHASE2_REPORT.md`) record the reliability fixes and distress-detection features and the review that led to them.
+_Not documented in the project files_ beyond the design goals below. The code states these design goals: alarms must not be silenced by the boat itself (only an operator acknowledges), no single failure of the IMU, Wi-Fi or backend may stop the SOS path, and LoRa airtime is checked at compile time against the send interval.
 
 ## Components and Hardware
 
@@ -154,7 +152,7 @@ pip install -r requirements.txt
 python backend.py            # http://localhost:5000
 ```
 
-On Windows, double-click `START_DASHBOARD.bat`. Optional environment variables: `SOS_WEBHOOK_ENABLED=1`, `SOS_WEBHOOK_URL`, `ROUTE_CONFIG` (default `route.json`).
+On Windows, double-click `START_DASHBOARD.bat` (needs Python installed with "Add python.exe to PATH"; keep the black window open, because closing it stops the dashboard). Optional environment variables: `SOS_WEBHOOK_ENABLED=1`, `SOS_WEBHOOK_URL`, `ROUTE_CONFIG` (default `route.json`).
 
 Firmware (Arduino IDE or arduino-cli, ESP32 board package):
 
@@ -162,7 +160,7 @@ Firmware (Arduino IDE or arduino-cli, ESP32 board package):
 2. Copy `gatewayesp32/secrets.example.h` to `gatewayesp32/secrets.h` (gitignored) and set `GATEWAY_AP_PASSWORD` (8+ characters). `WIFI_SSID` / `WIFI_PASS` are optional first-boot defaults.
 3. Give each boat a unique `BOAT_ID`; keep the radio block identical in all sketches; set the water sensor option and `DIVIDER_RATIO`.
 4. Flash `boatESP32`, `gatewayesp32` and optionally `relayESP32`.
-5. Power the gateway and join its `Gateway-Setup` hotspot from a phone to choose the Wi-Fi if needed.
+5. Power the gateway. If it does not know the Wi-Fi (new place or network), it opens a `Gateway-Setup` hotspot about 1 minute after losing Wi-Fi, or right after switching on. Join it from a phone with the `GATEWAY_AP_PASSWORD`, open `192.168.4.1` if the setup page does not appear, tap Configure WiFi, pick the network and Save. The hotspot disappears when it worked; if it returns after about a minute, the password was wrong. The gateway works on 2.4 GHz Wi-Fi only, and the gateway and laptop must be on the same network.
 
 For a route alert, fill in `points` and `corridor_width_m` in `route.json` and restart the backend.
 
@@ -170,7 +168,7 @@ For a route alert, fill in `points` and `corridor_width_m` in `route.json` and r
 
 - **Host tests (run):** `python test_backend.py` (11 tests) and `python test_route.py` (8 tests) pass without hardware.
 - **Compile-time checks:** airtime, filter, tilt and water logic simulations are `static_assert`s in the firmware.
-- **Firmware on hardware:** compile-only per `TEST_PLAN.md`; no bench or field results are recorded. The plan defines procedures (packet delivery ratio by SF and distance, SOS capture, GPS-loss behaviour, backend outage queue replay).
+- **Firmware on hardware:** compile-only; no bench or field results are recorded. Planned procedures (packet delivery ratio by SF and distance, SOS capture, GPS-loss behaviour, backend outage queue replay).
 - Values marked placeholder in the code are not yet justified by measurement.
 
 ## Limitations and Future Improvements
@@ -178,7 +176,7 @@ For a route alert, fill in `points` and `corridor_width_m` in `route.json` and r
 - Not supported: real capsize detection at sea (bench only), flood volume, battery runtime prediction, navigation safety, rescue-service notification, guaranteed delivery, waterproofing, regulatory compliance.
 - Gateway queue is RAM only (32 packets, lost on power loss); `/sos/ack` is unauthenticated on the LAN.
 - The analog water sensor is not fail-safe if its signal wire comes loose.
-- Not fixed, per the Phase 2 report: antimeridian longitude wrap and a lock on the route monitor.
+- Not fixed, per the Phase 2 review: antimeridian longitude wrap and a lock on the route monitor.
 - Next steps implied by the files: bench and field testing, calibrating the placeholder constants, entering the real route.
 
 ## Repository Structure
@@ -193,5 +191,5 @@ boatESP32/boatESP32.ino
 gatewayesp32/gatewayesp32.ino, secrets.example.h
 relayESP32/relayESP32.ino
 Files/EXTERNAL_DESIGN.png, INTERNAL_DESIGN.png
-README.md, SETUP_GUIDE.md, TEST_PLAN.md, PHASE1_REPORT.md, PHASE2_REPORT.md
+README.md
 ```

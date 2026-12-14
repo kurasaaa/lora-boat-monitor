@@ -16,3 +16,7 @@ context.md
 graphify-out/
 New folder/
 secrets.h
+
+# --- documentation: only the root README.md is tracked ---
+*.md
+!/README.md
