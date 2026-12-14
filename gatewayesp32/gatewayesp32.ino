@@ -3,6 +3,7 @@
 #include <WiFiManager.h>
 #include <ESPmDNS.h>
 #include <HTTPClient.h>
+#include <Preferences.h>
 #include "secrets.h"  // copy secrets.example.h to secrets.h (gitignored) and edit
 
 #define LORA_SS   5
@@ -135,10 +136,22 @@ void setup() {
   wm.setConnectTimeout(10);
   wm.setSaveConnectTimeout(PORTAL_SAVE_CONNECT_S);
 #ifdef WIFI_SSID
-  // Optional first-boot default from secrets.h. Used only while no Wi-Fi is
-  // saved yet, so a network chosen later in the hotspot is not overwritten.
+  // secrets.h Wi-Fi is used on first boot AND whenever secrets.h was edited and
+  // re-uploaded (a plain upload keeps the old saved network). Otherwise a
+  // network chosen later in the setup hotspot is not overwritten.
   WiFi.mode(WIFI_STA);
-  if (wm.getWiFiSSID(true) == "") wm.preloadWiFi(WIFI_SSID, WIFI_PASS);
+  {
+    Preferences prefs;
+    prefs.begin("gw", false);
+    String applied = prefs.getString("secrets", "");
+    String current = String(WIFI_SSID) + "\n" + WIFI_PASS;
+    if (wm.getWiFiSSID(true) == "" || applied != current) {
+      Serial.printf("Using Wi-Fi from secrets.h: \"%s\"\n", WIFI_SSID);
+      wm.preloadWiFi(WIFI_SSID, WIFI_PASS);
+      prefs.putString("secrets", current);
+    }
+    prefs.end();
+  }
 #endif
   if (!wm.autoConnect(SETUP_AP_NAME, GATEWAY_AP_PASSWORD)) {
     Serial.printf("WiFi not connected: setup hotspot \"%s\" is open (receiving LoRa meanwhile)\n",

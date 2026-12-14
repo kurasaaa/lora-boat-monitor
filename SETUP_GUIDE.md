@@ -1,4 +1,4 @@
-# Student guide: running the boat monitor (no coding needed)
+# Setup guide: running the boat monitor (no coding needed)
 
 You never need to edit code to run a demo. The boards come already programmed.
 If something here does not work, use the **Problems** table at the end.
@@ -77,7 +77,7 @@ also raises an SOS.
 
 ## What you must NOT claim in the presentation
 
-This is a student prototype. It does **not**:
+This is a prototype. It does **not**:
 - guarantee every message arrives (radio messages can be lost),
 - alert a rescue service (the SOS only shows on this dashboard),
 - measure sea state ("calm/rough" is only the box's tilt),

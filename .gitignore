@@ -1,5 +1,18 @@
-secrets.h
 **/secrets.h
 *.db
+*.docx
+*.log
+*.pdf
+*.rar
+*.tgz
+*.zip
+.idea/
+.pytest_cache/
+.vscode/
 __pycache__/
 build/
+CLAUDE.md
+context.md
+graphify-out/
+New folder/
+secrets.h

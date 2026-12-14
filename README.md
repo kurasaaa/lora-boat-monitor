@@ -1,168 +1,197 @@
 # LoRa Boat Monitor
 
-**Presenting or setting up, and not a programmer? Read [`STUDENT_GUIDE.md`](STUDENT_GUIDE.md).**
+A low-cost safety and tracking system for small boats. A boat unit (ESP32) sends GPS position, tilt, battery, water-ingress and SOS status over 433 MHz LoRa. A gateway (ESP32) forwards it over Wi-Fi to a Flask backend, and a web dashboard shows the fleet on a map with an SOS alarm. An optional relay unit extends range.
 
-ESP32 boat unit → LoRa (433 MHz) → ESP32 gateway → Wi-Fi → Flask backend (`backend.py`) → dashboard (`templates/dashboard.html`).
+Setup without programming: see [`SETUP_GUIDE.md`](SETUP_GUIDE.md). Test status of every feature: [`TEST_PLAN.md`](TEST_PLAN.md).
 
-Verification status of every feature is tracked in `TEST_PLAN.md`. Firmware is **compile-only** verified until bench results are recorded there. Backend logic is verified by host tests (`python test_backend.py`, `python test_route.py`).
+## Project Overview
 
-## Pin table — boat (ESP32 DevKit V1, 30-pin)
+- **Boat unit** (`boatESP32/`): reads GPS and an MPU6050, filters tilt, watches battery and water, handles the SOS button, and transmits one ASCII packet every 2 s.
+- **Relay unit** (`relayESP32/`, optional): re-sends boat packets it hears as `R1|<packet>`.
+- **Gateway** (`gatewayesp32/`): receives LoRa, queues up to 32 packets, and POSTs them as JSON to the backend. Wi-Fi is set up from a phone through a `Gateway-Setup` hotspot.
+- **Backend** (`backend.py`): Flask + SQLite. Parses and de-duplicates packets, logs SOS events, computes trip status, optionally checks a route corridor, and serves the dashboard.
+- **Dashboard** (`templates/dashboard.html`): map (Leaflet), boat cards, SOS alarm with acknowledge, multi-boat selector.
+
+## Engineering Background
+
+_Not documented in the project files_ beyond the design notes below. The code and reports state these design goals: alarms must not be silenced by the boat itself (only an operator acknowledges), no single failure of the IMU, Wi-Fi or backend may stop the SOS path, and LoRa airtime is checked at compile time against the send interval. The phase reports (`PHASE1_REPORT.md`, `PHASE2_REPORT.md`) record the reliability fixes and distress-detection features and the review that led to them.
+
+## Components and Hardware
+
+| Part | Purpose | Specs / notes from the files |
+|---|---|---|
+| ESP32 DevKit V1, 30-pin (boat, gateway, relay) | Controller | One per unit |
+| Ai-Thinker Ra-01 LoRa module (per `Files/*_DESIGN.png`) | 433 MHz radio | Labelled 410-525 MHz, +18 dBm in the diagrams; used at 433 MHz, 17 dBm |
+| GPS module (labelled NEO M8N in `Files/INTERNAL_DESIGN.png`) | Position, speed, UTC | UART2 at 9600 baud |
+| MPU6050 | Roll and pitch | I2C |
+| Push button | Manual SOS | To GND, internal pull-up |
+| Battery divider 220 kOhm / 100 kOhm + 100 nF | Battery voltage | For a 2S pack (8.4 V max) |
+| Water sensor (one of three build options) | Water ingress | Analog module (default), float switch, or two-wire probe |
+| Enclosures | Boat and gateway boxes | Shown in `Files/EXTERNAL_DESIGN.png`; no waterproofing tested |
+
+Wiring diagrams (Cirkit Designer): [`Files/INTERNAL_DESIGN.png`](Files/INTERNAL_DESIGN.png), [`Files/EXTERNAL_DESIGN.png`](Files/EXTERNAL_DESIGN.png). The diagrams predate the battery and water sensors; the tables below come from the code.
+
+## Software and Technologies
+
+- Firmware: Arduino C++ for ESP32. Libraries (from `#include`): TinyGPS++, LoRa (sandeepmistry), Adafruit MPU6050 and Adafruit Sensor, WiFiManager, ESPmDNS, HTTPClient, Preferences.
+- Backend: Python, Flask, requests, zeroconf (`requirements.txt`); SQLite database `boat_log.db`; weather from the Open-Meteo API.
+- Dashboard: single HTML page with Leaflet 1.9.4 (cdnjs) and Esri dark-gray tiles, so the dashboard needs internet access for the map.
+
+## System Architecture
+
+```mermaid
+flowchart LR
+  B[Boat ESP32<br/>GPS, MPU6050, battery,<br/>water, SOS button] -- LoRa 433 MHz --> G[Gateway ESP32]
+  B -. LoRa .-> R[Relay ESP32<br/>optional] -. "R1|packet" .-> G
+  G -- "Wi-Fi, HTTP POST /data" --> S[Flask backend<br/>SQLite]
+  S --> D[Dashboard<br/>map, status, SOS]
+  S -. optional webhook .-> W[SOS webhook URL]
+```
+
+The gateway finds the backend by mDNS (`boatserver`). Gateway and laptop must be on the same 2.4 GHz network.
+
+## Working Principle
+
+1. Every 2 s the boat builds an 18-field CSV packet (see payload table) and transmits it.
+2. The gateway receives it, adds RSSI and timing, and POSTs JSON `{"raw", "rssi", "rx_ms", "age_ms", "queued", "via"}` to `/data`. If the backend is down it queues up to 32 packets in RAM and retries with 1/2/5/10 s backoff.
+3. The backend validates the field count (9, 13, 14, 16, 17 or 18), drops duplicates on `(boat, bootId, seq)`, stores the packet, and updates the latest state per boat.
+4. If `sos=1`, the backend logs one event per `(boat, bootId, sosId)` and optionally calls the webhook.
+5. The dashboard polls `/latest` and shows position, status, battery, tilt, SOS cause and relay path. An SOS stays active until an operator presses Acknowledge (`POST /sos/ack`).
+6. A relay, if present, repeats boat packets with an `R1|` prefix; the gateway strips it into `via` and the backend drops the copy if it also heard the boat directly.
+
+## Circuit Connections and Pin Configuration
+
+Boat (ESP32 DevKit V1, 30-pin):
 
 | GPIO | Use | Notes |
 |---|---|---|
-| 26 | GPS RX (ESP32 ← GPS TX) | UART2 |
-| 27 | GPS TX (ESP32 → GPS RX) | UART2 |
+| 26 / 27 | GPS RX / TX | UART2 |
 | 5 | LoRa SS | VSPI CS |
-| 18 / 19 / 23 | LoRa SCK / MISO / MOSI | VSPI default bus |
+| 18 / 19 / 23 | LoRa SCK / MISO / MOSI | VSPI default |
 | 14 | LoRa RST | |
 | 4 | LoRa DIO0 | |
 | 21 / 22 | MPU6050 SDA / SCL | I2C |
-| 13 | SOS button to GND | `INPUT_PULLUP`, FALLING interrupt |
-| 34 | Battery divider midpoint | ADC1_CH6, input-only, no internal pull |
-| 33 | Water sensor sense | float: `INPUT_PULLUP`; probe: `INPUT_PULLDOWN` |
-| 25 | Water probe drive | probe build only; HIGH only while sampling |
+| 13 | SOS button to GND | `INPUT_PULLUP`, falling-edge interrupt |
+| 34 | Battery divider midpoint | ADC1, input-only |
+| 33 | Water sensor sense | analog (default, no pull-up), float (`INPUT_PULLUP`) or probe (`INPUT_PULLDOWN`) |
+| 25 | Water probe drive | probe build only |
 
-The gateway uses the same LoRa pins (5, 14, 4 and the VSPI bus).
+Gateway and relay use the same LoRa pins (5, 14, 4 and the VSPI bus).
 
-## Wiring for Phase 2 sensors (you build this)
+Battery: pack + -> 220 kOhm -> GPIO34 -> 100 kOhm -> GND, battery - to ESP32 GND, 100 nF from GPIO34 to GND. 8.4 V gives 2.625 V at the pin. Set `DIVIDER_RATIO = (R1+R2)/R2` (nominal 3.2) from measured resistor values.
 
-**Battery (2S Li-ion/LiPo, 8.4 V max):** battery + → R1 220 kΩ → GPIO34 → R2 100 kΩ → GND, with battery − tied to ESP32 GND.
-- 8.4 V gives 2.625 V at the pin, below the ~3.1 V usable ADC range at 11 dB attenuation.
-- **Fit a 100 nF capacitor from GPIO34 to GND (across R2).** The divider's ~69 kΩ source impedance is too high for the ESP32 ADC on its own, and readings will be low and noisy without it.
-- Measure R1 and R2 with a multimeter and set `DIVIDER_RATIO = (R1 + R2) / R2` in `boatESP32.ino`. The nominal value is 3.2.
-- The divider draws about 26 µA continuously.
-- This cannot measure a USB power bank's internal cell.
+Water sensor, selected in `boatESP32.ino`: `WATER_SENSOR_ANALOG 1` (current setting: red S/+/- module, power + from 3.3 V, wet above `WATER_ANALOG_WET_MV` = 1000 mV, placeholder to calibrate), otherwise `WATER_SENSOR_PROBE` 0 = float switch (prefer normally-closed: broken wire reads wet) or 1 = conductive probe (reads wet only below about 15 kOhm; fresh water likely will not trigger it).
 
-**Water sensor:** pick one and set `WATER_SENSOR_PROBE` in `boatESP32.ino`.
-- **Float switch (default, `0`, recommended):** wire it between GPIO33 and GND.
-  - **Prefer a normally-closed float** (opens when lifted, `WATER_FLOAT_WET_LEVEL = HIGH`). It is fail-safe: a broken or unplugged wire reads *wet* and raises the alarm.
-  - The default `LOW` assumes a normally-open float that *closes* when lifted. With that type, a broken wire reads dry.
-- **Two-wire conductive probe (`1`):** one electrode to GPIO25 (drive), the other to GPIO33 (sense, internal pull-down).
-  - The probe is powered only for ~100 µs per 500 ms sample, to slow electrolytic corrosion. Salt water will still corrode the electrodes, so inspect them.
-  - The read is digital against the ~45 kΩ internal pull-down (Vih ≈ 0.75 VDD), so it reads wet only below roughly 15 kΩ between the electrodes. Salt water should trigger it; fresh water likely will **not**. Bench-test with the actual water.
+### Payload (boat to backend)
 
-## Payload (boat → gateway → backend)
+Comma-separated, fields only ever appended.
 
-Comma-separated ASCII, one LoRa packet. Fields are only ever **appended**. Older firmware stops early, and the backend accepts 9, 13, 14, 16, 17 or 18 fields.
-
-| # | Field | Type / format | Since | Notes |
-|---|---|---|---|---|
-| 1 | boat id | `B1` | v0 | |
-| 2 | gpsFix | 0/1 | v0 | 1 only if fix valid **and** age < 3 s |
-| 3 | lat | deg, 6 dp | v0 | 0.000000 when gpsFix=0 |
-| 4 | lon | deg, 6 dp | v0 | 0.000000 when gpsFix=0 |
-| 5 | speedKmph | 1 dp | v0 | 0 when gpsFix=0 |
-| 6 | roll | deg, 1 dp | v0 | complementary-filtered since P2.2 |
-| 7 | pitch | deg, 1 dp | v0 | complementary-filtered since P2.2 |
-| 8 | seaCondition | `calm`/`rough`/`imu_fail` | v0 | tilt label, **not** a sea-state measurement; `imu_fail` = no MPU6050 at boot (tilt alarm off) |
-| 9 | sos | 0/1 | v0 | 1 during the boat's 30 s latch window |
-| 10 | seq | uint32 | P1 | +1 per packet; restarts at 0 on reboot |
-| 11 | fixAgeMs | int | P1 | GPS fix age, capped 999999; −1 = never had a fix |
-| 12 | sosId | uint32 | P1 | 0 when sos=0; high 16 bits = bootId high 16 bits |
-| 13 | gpsUtc | `HHMMSScc` | P1 | 0 if no GPS time; can be ~1 s stale |
-| 14 | bootId | uint32 | P1.5 | random per boot; backend dedupes on (boat, bootId, seq) |
-| 15 | battV | V, 2 dp | P2.1 | −1.00 until first reading |
-| 16 | battLow | 0/1 | P2.1 | 3 consecutive readings below `BATT_LOW_V` |
-| 17 | sosType | 0–3 | P2.3 | 0 none, 1 button, 2 auto_tilt, 3 water |
-| 18 | water | 0/1 | P2.4 | ingress confirmed (after `WATER_CONFIRM_MS`) |
-
-Worst-case length is 115 B (`LORA_MAX_PAYLOAD = 116`). Max airtime at SF9 / 125 kHz / CR4/5 is **615 ms**, against `SEND_INTERVAL` 2000 ms and `SOS_REPEAT_MS` 3000 ms. A `static_assert` enforces airtime × 2 < interval. Worst-case duty cycle is 30.8 % normal and 20.5 % during the SOS window. Check this against NTC rules.
-
-Gateway JSON to `/data`: `{"raw": "<payload>", "rssi": n, "rx_ms": n, "age_ms": n, "queued": bool, "via": "<relay id or empty>"}`. A relay re-sends a boat packet as `R1|<payload>`; the gateway strips the prefix into `via`, and then `rssi` is relay→gateway.
-
-## Config constants
-
-Boat values marked **PLACEHOLDER** are starting points that still need to be justified in the study.
-
-### Shared radio block (identical in both sketches)
-
-| Constant | Value | Meaning |
+| # | Field | Notes |
 |---|---|---|
-| `LORA_FREQ` | 433E6 | Hz |
-| `LORA_SF` | 9 | spreading factor |
-| `LORA_BW` | 125000 | Hz |
-| `LORA_TX_POWER` | 17 | dBm (check NTC limits) |
-| `SEND_INTERVAL` | 2000 ms | periodic packet |
-| `LORA_MAX_PAYLOAD` | 116 B | airtime budget |
+| 1 | boat id | e.g. `B1` |
+| 2 | gpsFix | 1 only if fix valid and age < 3 s |
+| 3, 4 | lat, lon | 6 dp |
+| 5 | speedKmph | |
+| 6, 7 | roll, pitch | filtered, degrees |
+| 8 | seaCondition | `calm`, `rough` (tilt label, not sea state) or `imu_fail` |
+| 9 | sos | 1 during the 30 s latch window |
+| 10 | seq | +1 per packet |
+| 11 | fixAgeMs | -1 = never had a fix |
+| 12 | sosId | 0 when no SOS |
+| 13 | gpsUtc | `HHMMSScc` |
+| 14 | bootId | random per boot |
+| 15 | battV | -1.00 until first reading |
+| 16 | battLow | 0/1 |
+| 17 | sosType | 0 none, 1 button, 2 auto_tilt, 3 water |
+| 18 | water | 0/1 |
 
-### Boat: SOS
-
-| Constant | Value | Meaning |
-|---|---|---|
-| `SOS_HOLD_MS` | 30000 ms | boat latch window |
-| `SOS_REPEAT_MS` | 3000 ms | repeat during the window |
-| `SOS_REARM_MS` | 200 ms | button re-arm |
-| `SOS_DEBOUNCE_DELAY` | 50 ms | button debounce |
-
-### Boat: battery (P2.1)
-
-| Constant | Value | Status |
-|---|---|---|
-| `DIVIDER_RATIO` | 3.2 | **fill in from measured resistors** |
-| `BATT_LOW_V` | 6.8 V | PLACEHOLDER (3.4 V/cell) |
-| `BATT_SAMPLE_MS` | 5000 ms | PLACEHOLDER |
-| `BATT_SAMPLES` | 16 | samples averaged |
-| `BATT_LOW_CONFIRM` | 3 | readings to set or clear |
-
-### Boat: tilt filter and capsize alarm (P2.2, P2.3)
-
-| Constant | Value | Status |
-|---|---|---|
-| `FILTER_ALPHA` | 0.98 | PLACEHOLDER (~0.5 s time constant at 100 Hz) |
-| `IMU_PERIOD_MS` | 10 ms | 100 Hz |
-| `SEA_ROUGH_DEG` | 15° | PLACEHOLDER |
-| `CALIB_MAX_ACCEL_VAR` | 0.01 (m/s²)² | PLACEHOLDER |
-| `CALIB_MAX_ATTEMPTS` | 5 | then zero offsets |
-| `IMU_LOG` | false | true for bench logging |
-| `TILT_ALARM_DEG` | 45° | PLACEHOLDER |
-| `TILT_ALARM_MS` | 10000 ms | PLACEHOLDER |
-| `TILT_REARM_HYST_DEG` | 10° | PLACEHOLDER (re-arm < 35°) |
-| `TILT_REARM_MS` | 5000 ms | PLACEHOLDER |
-
-### Boat: water sensor (P2.4)
-
-| Constant | Value | Status |
-|---|---|---|
-| `WATER_SENSOR_PROBE` | 0 | 0 float, 1 probe |
-| `WATER_FLOAT_WET_LEVEL` | LOW | depends on switch |
-| `WATER_SAMPLE_MS` | 500 ms | |
-| `WATER_PROBE_SETTLE_US` | 100 µs | |
-| `WATER_CONFIRM_MS` | 3000 ms | PLACEHOLDER |
-| `WATER_CLEAR_MS` | 10000 ms | PLACEHOLDER |
-
-### Gateway
+### Key constants
 
 | Constant | Value |
 |---|---|
-| `HTTP_TIMEOUT_MS` | 1500 ms |
-| `MDNS_TIMEOUT_MS` | 500 ms |
-| `PROBE_TIMEOUT_MS` | 500 ms |
-| `DRAIN_PER_LOOP` | 1 |
-| `BACKOFF_MS` | 1/2/5/10 s |
-| `QUEUE_CAP` | 32 packets (RAM, lost on power loss) |
-| `WIFI_RETRY_MS` | 30 s (paused while a phone is on the setup hotspot) |
-| `WIFI_LOST_PORTAL_MS` | 60 s without Wi-Fi, then the `Gateway-Setup` hotspot opens (non-blocking, closes when Wi-Fi is back) |
-| `PORTAL_SAVE_CONNECT_S` | 3 s (blocking connect on hotspot save, under the RX symbol timeout) |
+| `LORA_FREQ`, `LORA_SF`, `LORA_BW`, `LORA_TX_POWER` | 433E6, 9, 125000 Hz, 17 dBm (identical in all three sketches) |
+| `SEND_INTERVAL` | 2000 ms |
+| `LORA_MAX_PAYLOAD` | 116 B (worst case 115) |
+| `SOS_HOLD_MS` / `SOS_REPEAT_MS` | 30000 / 3000 ms |
+| `BATT_LOW_V` | 6.8 V (placeholder) |
+| `FILTER_ALPHA` | 0.98 (placeholder) |
+| `SEA_ROUGH_DEG` | 15 deg (placeholder) |
+| `TILT_ALARM_DEG` / `TILT_ALARM_MS` | 45 deg / 10000 ms (placeholders) |
+| `WATER_CONFIRM_MS` / `WATER_CLEAR_MS` | 3000 / 10000 ms (placeholders) |
+| Gateway `QUEUE_CAP`, `HTTP_TIMEOUT_MS`, `WIFI_LOST_PORTAL_MS` | 32, 1500 ms, 60000 ms |
+| Backend `NO_SIGNAL_TIMEOUT`, `EXPECTED_TRIP_DURATION`, `OVERDUE_GRACE_PERIOD` | 60 s, 30 min, 5 min |
 
-### Backend (environment variables / route.json)
+## Control Logic and Algorithms
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `SOS_WEBHOOK_ENABLED` | off | `1` to send webhooks |
-| `SOS_WEBHOOK_URL` | unset | no URL in repo |
-| `ROUTE_CONFIG` | `route.json` | route file path |
-| `points` | `[]` | **real route from you**; empty = disabled |
-| `corridor_width_m` | null | full corridor width |
-| `off_route_count` | 5 | PLACEHOLDER |
+**Tilt filter (complementary, 100 Hz):** the gyro-predicted angle is corrected by the accelerometer angle, wrap-safe across +/-180 deg.
 
-## SOS rules
+```cpp
+return wrap180(predicted + (1.0f - FILTER_ALPHA) * wrap180(accelAngle - predicted));
+```
 
-- One transport for every alarm: the button, the tilt alarm and the water alarm all go through `raiseSos()`. They share sosId generation, the 30 s latch, the 3 s repeat and TX priority.
-- A trigger during an active window creates **no new sosId**, and the event keeps its first `sosType`. The extra trigger is only logged on Serial.
-- While the tilt alarm is still latched (boat not back below 35° for 5 s) or water is still confirmed, the boat **extends** the current window at expiry. It keeps sending `sos=1` with the same sosId instead of going quiet.
-- The backend logs one event per (boat, bootId, sosId).
-- Clearing is an **operator action**: `POST /sos/ack {"id": n}` from the dashboard. The boat's `sos=0` never clears an alert. `/sos/ack` is unauthenticated on the LAN.
+Gyro offsets are calibrated only while the board is still (bounded retries, then zero offsets). A missing MPU6050 reports `imu_fail`; the boat keeps running and the SOS button still works.
 
-## Not supported by this system
+**Capsize alarm:** tilt above 45 deg continuously for 10 s raises SOS type 2. It re-arms only after 5 s below 35 deg (10 deg hysteresis).
 
-Real capsize detection at sea (bench only), flood volume, battery runtime prediction beyond a measured discharge test, navigation safety, rescue notification, guaranteed delivery, marine durability, regulatory compliance.
+**Water alarm:** sampled every 500 ms; wet for 3 s raises SOS type 3; dry for 10 s clears the condition.
+
+**SOS state:** button, tilt and water all go through one `raiseSos()`. A trigger during an active window creates no new sosId and keeps the first type. While tilt or water persists the window is extended with the same sosId. The boat never clears an alert; only `POST /sos/ack` does.
+
+**Battery:** 16 samples averaged every 5 s via `analogReadMilliVolts`; `battLow` needs 3 consecutive readings below 6.8 V to set or clear; a pin below 300 mV means "divider not wired" and reports -1.
+
+**Airtime check:** a constexpr Semtech AN1200.13 airtime function and `static_assert`s require 2 x airtime < `SEND_INTERVAL`. Reported worst case at SF9/125 kHz: 615 ms; duty cycle 30.8 % normal, 20.5 % during SOS (to be checked against NTC rules).
+
+**Route corridor (backend, `route.py`):** equirectangular projection (`x = R*dlon*cos(lat0)`, `y = R*dlat`, R = 6371000 m) and point-to-segment distance. A position is off-route beyond `corridor_width_m / 2`; `off_route_count` (5) consecutive valid fixes raise `off_route` / `on_route` events. Disabled while `route.json` has no points.
+
+**Trip status:** `no_data`, `lost_contact` (> 60 s silent), `overdue` (elapsed > 30 min + 5 min grace), else `on_time`.
+
+## Installation and Setup
+
+Backend and dashboard (Python 3):
+
+```bash
+pip install -r requirements.txt
+python backend.py            # http://localhost:5000
+```
+
+On Windows, double-click `START_DASHBOARD.bat`. Optional environment variables: `SOS_WEBHOOK_ENABLED=1`, `SOS_WEBHOOK_URL`, `ROUTE_CONFIG` (default `route.json`).
+
+Firmware (Arduino IDE or arduino-cli, ESP32 board package):
+
+1. Install the libraries listed above.
+2. Copy `gatewayesp32/secrets.example.h` to `gatewayesp32/secrets.h` (gitignored) and set `GATEWAY_AP_PASSWORD` (8+ characters). `WIFI_SSID` / `WIFI_PASS` are optional first-boot defaults.
+3. Give each boat a unique `BOAT_ID`; keep the radio block identical in all sketches; set the water sensor option and `DIVIDER_RATIO`.
+4. Flash `boatESP32`, `gatewayesp32` and optionally `relayESP32`.
+5. Power the gateway and join its `Gateway-Setup` hotspot from a phone to choose the Wi-Fi if needed.
+
+For a route alert, fill in `points` and `corridor_width_m` in `route.json` and restart the backend.
+
+## Testing and Validation
+
+- **Host tests (run):** `python test_backend.py` (11 tests) and `python test_route.py` (8 tests) pass without hardware.
+- **Compile-time checks:** airtime, filter, tilt and water logic simulations are `static_assert`s in the firmware.
+- **Firmware on hardware:** compile-only per `TEST_PLAN.md`; no bench or field results are recorded. The plan defines procedures (packet delivery ratio by SF and distance, SOS capture, GPS-loss behaviour, backend outage queue replay).
+- Values marked placeholder in the code are not yet justified by measurement.
+
+## Limitations and Future Improvements
+
+- Not supported: real capsize detection at sea (bench only), flood volume, battery runtime prediction, navigation safety, rescue-service notification, guaranteed delivery, waterproofing, regulatory compliance.
+- Gateway queue is RAM only (32 packets, lost on power loss); `/sos/ack` is unauthenticated on the LAN.
+- The analog water sensor is not fail-safe if its signal wire comes loose.
+- Not fixed, per the Phase 2 report: antimeridian longitude wrap and a lock on the route monitor.
+- Next steps implied by the files: bench and field testing, calibrating the placeholder constants, entering the real route.
+
+## Repository Structure
+
+```
+backend.py            Flask backend
+route.py, route.json  route corridor logic and config
+templates/dashboard.html
+requirements.txt, START_DASHBOARD.bat
+test_backend.py, test_route.py
+boatESP32/boatESP32.ino
+gatewayesp32/gatewayesp32.ino, secrets.example.h
+relayESP32/relayESP32.ino
+Files/EXTERNAL_DESIGN.png, INTERNAL_DESIGN.png
+README.md, SETUP_GUIDE.md, TEST_PLAN.md, PHASE1_REPORT.md, PHASE2_REPORT.md
+```

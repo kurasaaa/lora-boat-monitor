@@ -100,6 +100,12 @@ const unsigned long TILT_REARM_MS = 5000;    // PLACEHOLDER — justify in study
 // Float switch: a normally-CLOSED float (opens when lifted, WATER_FLOAT_WET_LEVEL
 // HIGH) is fail-safe: a broken wire reads wet. A normally-open one reads dry.
 #define WATER_SENSOR_PROBE 0
+// Red "water level" module (S/+/-): analog output, ~0 V dry, rising with water
+// on the traces. Takes precedence over the two modes above. Power its + from
+// 3.3 V, not 5 V (GPIO33 must stay below 3.3 V). A loose S wire floats and can
+// read anything, so it is NOT fail-safe like an NC float.
+#define WATER_SENSOR_ANALOG 1
+const uint32_t WATER_ANALOG_WET_MV = 1000;       // PLACEHOLDER — calibrate: read "WATER mV" dry vs. wet on Serial
 const uint8_t WATER_PIN = 33;
 const uint8_t WATER_PROBE_DRIVE_PIN = 25;
 const int WATER_FLOAT_WET_LEVEL = LOW;           // float switch closes to GND when lifted; flip for NC/inverted mount
@@ -343,7 +349,11 @@ void setup() {
 
   analogSetPinAttenuation(BATT_PIN, ADC_11db);  // ~0-3.1 V range, eFuse-calibrated mV
 
-#if WATER_SENSOR_PROBE
+#if WATER_SENSOR_ANALOG
+  pinMode(WATER_PIN, INPUT);  // no pull-up: it would lift the dry 0 V reading
+  analogSetPinAttenuation(WATER_PIN, ADC_11db);
+  Serial.printf("Water sensor: analog module (GPIO33), wet above %lu mV\n", (unsigned long)WATER_ANALOG_WET_MV);
+#elif WATER_SENSOR_PROBE
   pinMode(WATER_PIN, INPUT_PULLDOWN);
   pinMode(WATER_PROBE_DRIVE_PIN, OUTPUT);
   digitalWrite(WATER_PROBE_DRIVE_PIN, LOW);
@@ -532,7 +542,18 @@ void raiseSos(uint8_t type) {
 }
 
 void checkWater() {
-#if WATER_SENSOR_PROBE
+#if WATER_SENSOR_ANALOG
+  if (waterSampled && millis() - lastWaterSampleMs < WATER_SAMPLE_MS) return;
+  waterSampled = true;
+  lastWaterSampleMs = millis();
+  uint32_t mv = analogReadMilliVolts(WATER_PIN);
+  static uint8_t logEvery = 0;
+  if (++logEvery >= 10) {  // every 5 s: enough to calibrate WATER_ANALOG_WET_MV
+    logEvery = 0;
+    Serial.printf("WATER mV=%lu (wet above %lu)\n", (unsigned long)mv, (unsigned long)WATER_ANALOG_WET_MV);
+  }
+  applyWaterSample(mv > WATER_ANALOG_WET_MV);
+#elif WATER_SENSOR_PROBE
   // Two-phase, no delay(): drive the probe, read it on a later loop() pass
   // once WATER_PROBE_SETTLE_US has passed, then switch the drive off again so
   // the electrodes carry current only while sampling (slows electrolysis).
